@@ -1,4 +1,4 @@
-import type { Track, TrackQualityTag } from '../types/music';
+import type { AudioQuality, Track, TrackQualityTag } from '../types/music';
 import { searchItunesTracks } from './itunesApi';
 import { isValidYouTubeVideoId } from './youtubePlayer';
 
@@ -61,6 +61,12 @@ const KNOCKOFF_KEYWORDS = [
   'tribute',
   'karaoke',
   'instrumental',
+  'remix',
+  'mashup',
+  'sped up',
+  'lofi',
+  'status',
+  'whatsapp',
   '8d',
   'ringtone',
   'bgm',
@@ -262,7 +268,20 @@ function formatVerifiedSaavnQuality(rawQuality?: string): {
   return known[norm] || { qualityTag: 'Full Stream', bitrateLabel: 'FULL STREAM' };
 }
 
-function pickBestDownloadVariant(variants?: RawMediaVariant[]): {
+let preferredAudioQuality: AudioQuality = '320kbps';
+
+export function setPreferredAudioQuality(quality: AudioQuality): void {
+  preferredAudioQuality = quality;
+}
+
+export function getPreferredAudioQuality(): AudioQuality {
+  return preferredAudioQuality;
+}
+
+export function pickBestDownloadVariant(
+  variants?: RawMediaVariant[],
+  quality: AudioQuality = preferredAudioQuality
+): {
   url: string;
   qualityTag: TrackQualityTag;
   bitrateLabel: string;
@@ -270,7 +289,11 @@ function pickBestDownloadVariant(variants?: RawMediaVariant[]): {
   if (!Array.isArray(variants) || variants.length === 0) {
     return { url: '', qualityTag: 'Full Stream', bitrateLabel: 'FULL STREAM' };
   }
-  const priority = ['320kbps', '160kbps', '96kbps', '48kbps', '12kbps'];
+  // JioSaavn streams max out at 320 kbps AAC/MP4; 'balanced' genuinely prefers 160 kbps to reduce buffering.
+  const priority =
+    quality === 'balanced'
+      ? ['160kbps', '96kbps', '320kbps', '48kbps', '12kbps']
+      : ['320kbps', '160kbps', '96kbps', '48kbps', '12kbps'];
   for (const q of priority) {
     const match = variants.find((v) => v.quality?.toLowerCase() === q && (v.url || v.link));
     if (match) {

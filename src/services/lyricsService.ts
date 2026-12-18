@@ -190,7 +190,8 @@ export async function fetchSyncedLyrics(
     return { lines: [], isSynced: false, status: 'unavailable' };
   }
 
-  const cacheKey = `${normalizeLyricsText(cleanTitle)}::${normalizeLyricsText(cleanArtist)}`;
+  const durationBucket = duration > 45 ? String(Math.round(duration / 30)) : '0';
+  const cacheKey = `${normalizeLyricsText(cleanTitle)}::${normalizeLyricsText(cleanArtist)}::${durationBucket}`;
   const cached = lyricsCache.get(cacheKey);
   if (cached) return cached;
 
