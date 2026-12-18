@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ChevronDown,
   Heart,
+  Loader2,
   MoreVertical,
   Pause,
   Play,
@@ -23,13 +25,18 @@ interface FullPlayerModalProps {
   open: boolean;
   track: Track | null;
   isPlaying: boolean;
+  isBuffering?: boolean;
+  playbackError?: string | null;
   currentTime: number;
   duration: number;
   volume: number;
+  isMuted?: boolean;
   shuffle: boolean;
   repeat: RepeatMode;
   isFavorite: boolean;
   lyrics: LyricLine[];
+  lyricsSynced?: boolean;
+  lyricsError?: string | null;
   lyricsLoading: boolean;
   lyricsEnabled: boolean;
   openInAppEnabled: boolean;
@@ -39,6 +46,7 @@ interface FullPlayerModalProps {
   onPrev: () => void;
   onSeek: (time: number) => void;
   onVolumeChange: (val: number) => void;
+  onToggleMute?: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleFavorite: (track: Track) => void;
@@ -50,13 +58,18 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   open,
   track,
   isPlaying,
+  isBuffering = false,
+  playbackError = null,
   currentTime,
   duration,
   volume,
+  isMuted = false,
   shuffle,
   repeat,
   isFavorite,
   lyrics,
+  lyricsSynced = false,
+  lyricsError = null,
   lyricsLoading,
   lyricsEnabled,
   openInAppEnabled,
@@ -66,6 +79,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   onPrev,
   onSeek,
   onVolumeChange,
+  onToggleMute,
   onToggleShuffle,
   onCycleRepeat,
   onToggleFavorite,
@@ -73,6 +87,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   onOpenInApp,
 }) => {
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
+  const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
   const [renderedTrack, setRenderedTrack] = useState<Track | null>(track);
   const isOpen = open && Boolean(track);
   const { mounted, visible } = useAnimatedMount(isOpen, 280);
@@ -80,6 +95,13 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   useEffect(() => {
     if (track) setRenderedTrack(track);
   }, [track]);
+
+  // Reset lyrics scroll cleanly when track changes
+  useEffect(() => {
+    if (lyricsScrollRef.current) {
+      lyricsScrollRef.current.scrollTop = 0;
+    }
+  }, [track?.id]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -91,29 +113,32 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   }, [isOpen, onClose]);
 
   const activeIndex = useMemo(() => {
-    if (lyrics.length === 0) return -1;
-    let idx = 0;
+    if (!lyricsSynced || lyrics.length === 0) return -1;
+    let idx = -1;
     for (let i = 0; i < lyrics.length; i++) {
-      if (currentTime >= lyrics[i].time) {
+      if (lyrics[i].time >= 0 && currentTime >= lyrics[i].time) {
         idx = i;
-      } else {
+      } else if (lyrics[i].time > currentTime) {
         break;
       }
     }
     return idx;
-  }, [lyrics, currentTime]);
+  }, [lyrics, lyricsSynced, currentTime]);
 
   useEffect(() => {
-    if (isOpen && activeLineRef.current) {
+    if (isOpen && lyricsSynced && activeIndex >= 0 && activeLineRef.current) {
       activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [activeIndex, isOpen]);
+  }, [activeIndex, isOpen, lyricsSynced]);
 
   if (!mounted || !renderedTrack) return null;
 
   const activeTrack = track || renderedTrack;
-  const safeDuration = Math.max(duration || activeTrack.duration || 30, 1);
-  const progressPct = Math.min(100, Math.max(0, (currentTime / safeDuration) * 100));
+  const safeDuration = Math.max(duration || activeTrack.duration || 0, 1);
+  const displayDuration = duration > 0 ? duration : activeTrack.duration || 0;
+  const progressPct =
+    displayDuration > 0 ? Math.min(100, Math.max(0, (currentTime / displayDuration) * 100)) : 0;
+  const effectiveVolume = isMuted ? 0 : volume;
 
   return (
     <div
@@ -145,15 +170,17 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
         <div className="text-center min-w-0 px-2">
           <p className="text-[11px] uppercase tracking-[0.18em] text-pink-200/80 font-medium">
-            Now Playing ·{' '}
+            {isBuffering ? 'Buffering · ' : 'Now Playing · '}
             {activeTrack.qualityTag ||
               (activeTrack.source === 'local'
                 ? 'Local Audio'
                 : activeTrack.source === 'youtube'
                   ? 'YouTube • Full'
-                  : activeTrack.isFullLength
-                    ? '320 kbps • Full'
-                    : '30s Preview')}
+                  : activeTrack.source === 'curated'
+                    ? 'Stream'
+                    : activeTrack.isFullLength
+                      ? 'Full Stream'
+                      : '30s Preview')}
           </p>
           <p className="text-xs text-slate-400 truncate max-w-[220px] sm:max-w-md">
             {activeTrack.album}
@@ -231,6 +258,16 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               </button>
             </div>
 
+            {playbackError && (
+              <div
+                role="alert"
+                className="w-full max-w-[400px] mt-3 px-3.5 py-2 rounded-xl bg-rose-500/15 border border-rose-400/30 text-xs text-rose-200 flex items-center gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-300" />
+                <span className="truncate">{playbackError}</span>
+              </div>
+            )}
+
             {/* Scrubber */}
             <div className="w-full max-w-[400px] mt-5">
               <div className="relative h-5 flex items-center">
@@ -253,7 +290,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               </div>
               <div className="flex items-center justify-between text-xs font-mono-tabular text-slate-400 mt-1">
                 <span>{formatDuration(currentTime)}</span>
-                <span>{formatDuration(safeDuration)}</span>
+                <span>{displayDuration > 0 ? formatDuration(displayDuration) : '--:--'}</span>
               </div>
             </div>
 
@@ -285,9 +322,11 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                 className={`ab-ripple-host ab-tactile w-16 h-16 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center hover:scale-105 active:scale-90 transition-transform duration-150 ${
                   isPlaying ? 'ab-play-halo' : 'shadow-[0_10px_28px_rgba(249,168,212,0.34)]'
                 }`}
-                aria-label={isPlaying ? 'Pause' : 'Play'}
+                aria-label={isBuffering && !isPlaying ? 'Loading audio' : isPlaying ? 'Pause' : 'Play'}
               >
-                {isPlaying ? (
+                {isBuffering && !isPlaying ? (
+                  <Loader2 className="w-7 h-7 animate-spin" />
+                ) : isPlaying ? (
                   <Pause className="w-7 h-7 fill-current" />
                 ) : (
                   <Play className="w-7 h-7 fill-current ml-0.5" />
@@ -323,17 +362,21 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             <div className="w-full max-w-[320px] mt-5 flex items-center gap-3">
               <button
                 type="button"
-                onClick={() => onVolumeChange(volume > 0 ? 0 : 0.8)}
+                onClick={() => (onToggleMute ? onToggleMute() : onVolumeChange(effectiveVolume > 0 ? 0 : 0.82))}
                 className="ab-ripple-host ab-tactile min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-300 hover:text-white"
-                aria-label={volume === 0 ? 'Unmute' : 'Mute'}
+                aria-label={effectiveVolume === 0 ? 'Unmute' : 'Mute'}
               >
-                {volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                {effectiveVolume === 0 ? (
+                  <VolumeX className="w-4 h-4" />
+                ) : (
+                  <Volume2 className="w-4 h-4" />
+                )}
               </button>
               <div className="relative flex-1 h-5 flex items-center">
                 <div className="w-full h-1.5 rounded-full bg-white/12 overflow-hidden">
                   <div
                     className="h-full ab-accent-gradient rounded-full"
-                    style={{ width: `${volume * 100}%` }}
+                    style={{ width: `${effectiveVolume * 100}%` }}
                   />
                 </div>
                 <input
@@ -341,7 +384,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                   min={0}
                   max={1}
                   step={0.01}
-                  value={volume}
+                  value={effectiveVolume}
                   onChange={(e) => onVolumeChange(Number(e.target.value))}
                   aria-label="Volume"
                   className="ab-range absolute inset-0 w-full opacity-0 hover:opacity-100 focus:opacity-100"
@@ -350,28 +393,44 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             </div>
           </div>
 
-          {/* Right: Synced Lyrics */}
+          {/* Right: Lyrics (Synced or Plain — never faked) */}
           {lyricsEnabled && (
             <div className="lg:col-span-6 h-[320px] lg:h-[480px] rounded-2xl bg-[#191632] border border-[rgba(244,180,224,0.18)] p-5 sm:p-6 flex flex-col">
               <div className="flex items-center justify-between pb-3 border-b border-white/10">
                 <h3 className="font-display text-sm font-semibold tracking-wide text-pink-200">
-                  Synced Lyrics
+                  {lyricsSynced ? 'Synced Lyrics' : 'Lyrics'}
                 </h3>
-                <span className="text-xs text-slate-400">Tap any line to seek</span>
+                <span className="text-xs text-slate-400">
+                  {lyricsLoading
+                    ? 'Loading lyrics...'
+                    : lyricsSynced
+                      ? 'Tap any line to seek'
+                      : lyrics.length > 0
+                        ? 'Plain lyrics'
+                        : 'Unavailable'}
+                </span>
               </div>
 
-              <div className="flex-1 overflow-y-auto ab-scrollbar py-6 space-y-2.5 pr-2">
+              <div
+                ref={lyricsScrollRef}
+                className="flex-1 overflow-y-auto ab-scrollbar py-6 space-y-2.5 pr-2"
+              >
                 {lyricsLoading ? (
                   <div className="space-y-3 pt-4">
                     <div className="h-5 w-3/4 rounded bg-white/10 animate-pulse" />
                     <div className="h-5 w-2/3 rounded bg-white/10 animate-pulse" />
                     <div className="h-5 w-4/5 rounded bg-white/10 animate-pulse" />
                   </div>
+                ) : lyricsError ? (
+                  <div className="pt-6 space-y-1.5">
+                    <p className="text-sm font-medium text-rose-200">{lyricsError}</p>
+                    <p className="text-xs text-slate-400">Lyrics unavailable</p>
+                  </div>
                 ) : lyrics.length === 0 ? (
                   <p className="text-sm text-slate-400 pt-6">
-                    Lyrics unavailable for this track.
+                    Lyrics unavailable
                   </p>
-                ) : (
+                ) : lyricsSynced ? (
                   lyrics.map((line, idx) => {
                     const isActive = idx === activeIndex;
                     return (
@@ -380,16 +439,27 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                         ref={isActive ? activeLineRef : null}
                         type="button"
                         onClick={() => onSeek(line.time)}
-                        className={`ab-ripple-host block w-full text-left rounded-xl px-3.5 py-2 origin-left transition-all duration-300 ease-out ${
+                        className={`ab-ripple-host block w-full text-left rounded-xl px-3.5 py-2 origin-left transition-all duration-300 ease-out leading-relaxed ${
                           isActive
-                            ? 'text-lg sm:text-xl font-bold text-white scale-[1.03] bg-pink-400/12 border border-pink-300/25 shadow-[0_0_26px_rgba(249,168,212,0.18)]'
-                            : 'text-base text-slate-400/80 hover:text-slate-200 hover:bg-white/5 scale-100 border border-transparent'
+                            ? 'text-lg sm:text-xl font-bold text-white scale-[1.02] bg-pink-400/12 border border-pink-300/25 shadow-[0_0_26px_rgba(249,168,212,0.18)]'
+                            : 'text-base text-slate-400/85 hover:text-slate-200 hover:bg-white/5 scale-100 border border-transparent'
                         }`}
                       >
                         {line.text}
                       </button>
                     );
                   })
+                ) : (
+                  <div className="space-y-2.5">
+                    {lyrics.map((line, idx) => (
+                      <p
+                        key={`plain-${idx}`}
+                        className="text-base leading-relaxed text-slate-200/90 px-2"
+                      >
+                        {line.text}
+                      </p>
+                    ))}
+                  </div>
                 )}
               </div>
             </div>
