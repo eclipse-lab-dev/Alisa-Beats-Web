@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  Clock,
   Compass,
   Disc3,
   ExternalLink,
@@ -7,11 +9,14 @@ import {
   Heart,
   Home,
   Library,
+  ListMusic,
+  ListPlus,
   Maximize2,
   MoreVertical,
   Music2,
   Pause,
   Play,
+  Plus,
   Radio,
   Repeat,
   Repeat1,
@@ -21,14 +26,16 @@ import {
   SkipBack,
   SkipForward,
   Smartphone,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
   WifiOff,
   X,
 } from 'lucide-react';
-import { AccountDrawer } from './components/AccountDrawer';
+import { AccountDrawer, type AccountSubView } from './components/AccountDrawer';
 import { BrandMark } from './components/BrandMark';
+import { CreatePlaylistModal } from './components/CreatePlaylistModal';
 import { FullPlayerModal } from './components/FullPlayerModal';
 import { OpenInAppModal } from './components/OpenInAppModal';
 import { SplashOverlay } from './components/SplashOverlay';
@@ -41,13 +48,26 @@ import {
   SIDEBAR_PLAYLISTS,
 } from './data/curatedTracks';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
+import {
+  loadSavedGoogleUser,
+  restoreLibraryFromGoogleDrive,
+  signInWithGoogleDrive,
+  signOutGoogleUser,
+  syncLibraryToGoogleDrive,
+} from './services/googleSync';
 import { fetchSyncedLyrics, getAmbientLyricsFallback } from './services/lyricsService';
-import { fetchRelatedVibeTracks, searchFullLengthTracks } from './services/musicApi';
+import {
+  fetchRelatedVibeTracks,
+  resolveFullLengthTrack,
+  searchFullLengthTracks,
+} from './services/musicApi';
 import { DEFAULT_REMOTE_CONFIG, fetchRemoteAppConfig } from './services/remoteConfig';
 import {
   buildDynamicHomePlan,
   createEmptyTasteProfile,
+  getPersonalizedExploreChips,
   loadTasteProfile,
+  mapDiscoveryChipToQuery,
   recordLikeInTaste,
   recordPlayInTaste,
   recordSearchInTaste,
@@ -56,6 +76,9 @@ import {
 } from './services/tasteEngine';
 import type {
   AudioQuality,
+  GoogleUserProfile,
+  LibraryBackupPayload,
+  LibraryTab,
   LyricLine,
   MixCollection,
   NavSection,
@@ -64,6 +87,7 @@ import type {
   RepeatMode,
   TasteProfile,
   Track,
+  UserPlaylist,
 } from './types/music';
 import { getAmbientFallbackAudioUrl } from './utils/audioFallback';
 import { buildPlatformLinks, formatDuration, formatRelativeTime } from './utils/deepLinks';
@@ -73,6 +97,8 @@ const STORAGE_KEYS = {
   QUALITY: 'alisa_beats_audio_quality',
   FAVORITES: 'alisa_beats_favorites_v1',
   RECENT: 'alisa_beats_recent_v1',
+  PLAYLISTS: 'alisa_beats_playlists_v1',
+  LAST_SYNCED: 'alisa_beats_last_synced_v1',
 };
 
 function readStorageJson<T>(key: string, fallback: T): T {
@@ -149,7 +175,16 @@ export default function App() {
   const [recentPlays, setRecentPlays] = useState<RecentPlayEntry[]>(() =>
     readStorageJson<RecentPlayEntry[]>(STORAGE_KEYS.RECENT, [])
   );
+  const [userPlaylists, setUserPlaylists] = useState<UserPlaylist[]>(() =>
+    readStorageJson<UserPlaylist[]>(STORAGE_KEYS.PLAYLISTS, [])
+  );
   const [tasteProfile, setTasteProfile] = useState<TasteProfile>(() => loadTasteProfile());
+  const [googleUser, setGoogleUser] = useState<GoogleUserProfile | null>(() => loadSavedGoogleUser());
+  const [isSyncingDrive, setIsSyncingDrive] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => {
+    const raw = localStorage.getItem(STORAGE_KEYS.LAST_SYNCED);
+    return raw ? Number(raw) || null : null;
+  });
   const [relativeNow, setRelativeNow] = useState(() => Date.now());
 
   // Dynamic Home & Catalog State
@@ -167,7 +202,8 @@ export default function App() {
   const [navSection, setNavSection] = useState<NavSection>('overview');
   const [activePlaylistId, setActivePlaylistId] = useState<string>('all');
   const [chartTab, setChartTab] = useState<'global' | 'new'>('global');
-  const [libraryTab, setLibraryTab] = useState<'all' | 'local' | 'favorites' | 'recent'>('all');
+  const [libraryTab, setLibraryTab] = useState<LibraryTab>('playlists');
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
 
   // Search State
   const [searchQuery, setSearchQuery] = useState('');
@@ -200,6 +236,9 @@ export default function App() {
   const [optionsTrack, setOptionsTrack] = useState<Track | null>(null);
   const [showFullPlayer, setShowFullPlayer] = useState(false);
   const [showAccountDrawer, setShowAccountDrawer] = useState(false);
+  const [accountSubView, setAccountSubView] = useState<AccountSubView>('main');
+  const [showCreatePlaylist, setShowCreatePlaylist] = useState(false);
+  const [createPlaylistSeedTrack, setCreatePlaylistSeedTrack] = useState<Track | null>(null);
   const [copiedTrackId, setCopiedTrackId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -207,6 +246,9 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
+  const activeTrackIdRef = useRef<string | null>(currentTrack?.id || null);
+  activeTrackIdRef.current = currentTrack?.id || null;
+  const pushedHistoryCountRef = useRef(0);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -235,7 +277,7 @@ export default function App() {
     };
   }, []);
 
-  // Dynamic First-Open & Personalized Home Feed Hydration (no hardcoded default first song)
+  // Sequential Home Screen Hydration (prevents mirror rate-limiting on startup)
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
@@ -246,34 +288,65 @@ export default function App() {
       setQuickMixes(plan.quickMixes);
       setTopMixes(plan.topMixes);
 
-      try {
-        const [heroPool, chartPool, releasePool] = await Promise.all([
-          searchFullLengthTracks(plan.heroSeedQuery, 15, controller.signal).catch(() => []),
-          searchFullLengthTracks(plan.chartQuery, 12, controller.signal).catch(() => []),
-          searchFullLengthTracks(plan.newReleaseQuery, 12, controller.signal).catch(() => []),
-        ]);
+      const dedupeMerge = (lists: Track[][]): Track[] => {
+        const seen = new Set<string>();
+        const out: Track[] = [];
+        for (const list of lists) {
+          for (const t of list) {
+            if (!seen.has(t.id)) {
+              seen.add(t.id);
+              out.push(t);
+            }
+          }
+        }
+        return out;
+      };
 
+      try {
+        // 1) Featured Hero pool first
+        const heroPool = await searchFullLengthTracks(plan.heroSeedQuery, 14, controller.signal).catch(
+          () => []
+        );
         if (!active) return;
 
-        const combined: Track[] = [];
-        const seen = new Set<string>();
-        for (const t of [...heroPool, ...chartPool, ...releasePool]) {
-          if (!seen.has(t.id)) {
-            seen.add(t.id);
-            combined.push(t);
+        if (heroPool.length > 0 && !isPlayingRef.current) {
+          const topWindow = heroPool.slice(0, Math.min(6, heroPool.length));
+          const freshPick = topWindow[Math.floor(Math.random() * topWindow.length)];
+          if (freshPick) {
+            setCurrentTrack((prev) => prev || freshPick);
+            setDuration((prevDur) => (prevDur > 0 ? prevDur : freshPick.duration));
+            setQueue((prevQueue) =>
+              prevQueue.length > 1 ? prevQueue : sortQueueByVibe(freshPick, heroPool)
+            );
           }
         }
 
+        // 2) Sequential Charts fetch
+        const chartPool = await searchFullLengthTracks(plan.chartQuery, 12, controller.signal).catch(
+          () => []
+        );
+        if (!active) return;
+
+        // 3) Sequential New Releases fetch
+        const releasePool = await searchFullLengthTracks(
+          plan.newReleaseQuery,
+          12,
+          controller.signal
+        ).catch(() => []);
+        if (!active) return;
+
+        const combined = dedupeMerge([heroPool, chartPool, releasePool]);
         const effectiveCatalog =
           combined.length > 0
             ? combined
             : [...CURATED_TRACKS].sort(() => Math.random() - 0.5);
 
         setCatalog(effectiveCatalog);
-        setLiveChartTracks(chartPool.length > 0 ? chartPool.slice(0, 7) : effectiveCatalog.slice(0, 7));
+        setLiveChartTracks(
+          chartPool.length > 0 ? chartPool.slice(0, 7) : effectiveCatalog.slice(0, 7)
+        );
         setLiveNewReleases(releasePool.length > 0 ? releasePool : effectiveCatalog);
 
-        // Update mix artwork dynamically from live results
         setQuickMixes((prev) =>
           prev.map((m, i) => ({
             ...m,
@@ -283,26 +356,20 @@ export default function App() {
         setTopMixes((prev) =>
           prev.map((m, i) => ({
             ...m,
-            artwork:
-              effectiveCatalog[(i + 3) % effectiveCatalog.length]?.artwork || m.artwork,
+            artwork: effectiveCatalog[(i + 3) % effectiveCatalog.length]?.artwork || m.artwork,
           }))
         );
 
-        // Pick randomized fresh featured track from top results if none playing yet
         if (!isPlayingRef.current) {
-          const topWindow = heroPool.slice(0, Math.min(6, heroPool.length));
-          const freshPick =
-            topWindow.length > 0
-              ? topWindow[Math.floor(Math.random() * topWindow.length)]
-              : effectiveCatalog[Math.floor(Math.random() * effectiveCatalog.length)];
-
-          if (freshPick) {
-            setCurrentTrack((prev) => prev || freshPick);
-            setDuration((prevDur) => (prevDur > 0 ? prevDur : freshPick.duration));
+          const fallbackPick =
+            effectiveCatalog[Math.floor(Math.random() * effectiveCatalog.length)];
+          if (fallbackPick) {
+            setCurrentTrack((prev) => prev || fallbackPick);
+            setDuration((prevDur) => (prevDur > 0 ? prevDur : fallbackPick.duration));
             setQueue((prevQueue) =>
               prevQueue.length > 1
                 ? prevQueue
-                : sortQueueByVibe(freshPick, effectiveCatalog)
+                : sortQueueByVibe(fallbackPick, effectiveCatalog)
             );
           }
         }
@@ -356,11 +423,181 @@ export default function App() {
   useEffect(() => {
     try {
       const serializable = recentPlays.filter((r) => !r.track.source || r.track.source !== 'local');
-      localStorage.setItem(STORAGE_KEYS.RECENT, JSON.stringify(serializable.slice(0, 14)));
+      localStorage.setItem(STORAGE_KEYS.RECENT, JSON.stringify(serializable.slice(0, 40)));
     } catch {
       // Ignore
     }
   }, [recentPlays]);
+
+  useEffect(() => {
+    try {
+      const sanitizedPlaylists = userPlaylists.map((pl) => ({
+        ...pl,
+        tracks: pl.tracks.filter((t) => t.source !== 'local'),
+      }));
+      localStorage.setItem(STORAGE_KEYS.PLAYLISTS, JSON.stringify(sanitizedPlaylists));
+    } catch {
+      // Ignore
+    }
+  }, [userPlaylists]);
+
+  // Native Mobile Back-Button Navigation Stack (window.history.pushState + popstate)
+  const pushHistoryLayer = useCallback((layer: string) => {
+    try {
+      window.history.pushState({ alisaLayer: layer, ts: Date.now() }, '');
+      pushedHistoryCountRef.current += 1;
+    } catch {
+      // Ignore in restricted contexts
+    }
+  }, []);
+
+  const navBackStateRef = useRef({
+    showCreatePlaylist,
+    showOpenInApp,
+    optionsTrack,
+    showAccountDrawer,
+    accountSubView,
+    showFullPlayer,
+    selectedPlaylistId,
+    searchQuery,
+    navSection,
+  });
+  navBackStateRef.current = {
+    showCreatePlaylist,
+    showOpenInApp,
+    optionsTrack,
+    showAccountDrawer,
+    accountSubView,
+    showFullPlayer,
+    selectedPlaylistId,
+    searchQuery,
+    navSection,
+  };
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (pushedHistoryCountRef.current > 0) {
+        pushedHistoryCountRef.current -= 1;
+      }
+      const s = navBackStateRef.current;
+      if (s.showCreatePlaylist) {
+        setShowCreatePlaylist(false);
+        setCreatePlaylistSeedTrack(null);
+        return;
+      }
+      if (s.showOpenInApp) {
+        setShowOpenInApp(false);
+        return;
+      }
+      if (s.optionsTrack) {
+        setOptionsTrack(null);
+        return;
+      }
+      if (s.showAccountDrawer) {
+        if (s.accountSubView !== 'main') {
+          setAccountSubView('main');
+        } else {
+          setShowAccountDrawer(false);
+        }
+        return;
+      }
+      if (s.showFullPlayer) {
+        setShowFullPlayer(false);
+        return;
+      }
+      if (s.selectedPlaylistId) {
+        setSelectedPlaylistId(null);
+        return;
+      }
+      if (s.searchQuery.trim()) {
+        setSearchQuery('');
+        return;
+      }
+      if (s.navSection !== 'overview') {
+        setNavSection('overview');
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const closeOverlayCleanly = useCallback((directClose: () => void) => {
+    if (pushedHistoryCountRef.current > 0) {
+      window.history.back();
+    } else {
+      directClose();
+    }
+  }, []);
+
+  const openFullPlayerModal = useCallback(() => {
+    if (!showFullPlayer) pushHistoryLayer('fullPlayer');
+    setShowFullPlayer(true);
+  }, [showFullPlayer, pushHistoryLayer]);
+
+  const openAccountDrawerPanel = useCallback(() => {
+    if (!showAccountDrawer) pushHistoryLayer('account');
+    setAccountSubView('main');
+    setShowAccountDrawer(true);
+  }, [showAccountDrawer, pushHistoryLayer]);
+
+  const handleAccountSubViewChange = useCallback(
+    (nextView: AccountSubView) => {
+      if (nextView !== 'main' && accountSubView === 'main') {
+        pushHistoryLayer(`account-${nextView}`);
+        setAccountSubView(nextView);
+      } else if (nextView === 'main' && accountSubView !== 'main') {
+        closeOverlayCleanly(() => setAccountSubView('main'));
+      } else {
+        setAccountSubView(nextView);
+      }
+    },
+    [accountSubView, pushHistoryLayer, closeOverlayCleanly]
+  );
+
+  const openOptionsModal = useCallback(
+    (track: Track) => {
+      if (!optionsTrack) pushHistoryLayer('options');
+      setOptionsTrack(track);
+    },
+    [optionsTrack, pushHistoryLayer]
+  );
+
+  const openCreatePlaylistModal = useCallback(
+    (seedTrack?: Track | null) => {
+      setCreatePlaylistSeedTrack(seedTrack || null);
+      if (!showCreatePlaylist) pushHistoryLayer('createPlaylist');
+      setShowCreatePlaylist(true);
+    },
+    [showCreatePlaylist, pushHistoryLayer]
+  );
+
+  const navigateToSection = useCallback(
+    (section: NavSection) => {
+      if (section === navSection && !selectedPlaylistId) return;
+      if (section !== 'overview' && navSection === 'overview') {
+        pushHistoryLayer(`nav-${section}`);
+      }
+      setSelectedPlaylistId(null);
+      setNavSection(section);
+    },
+    [navSection, selectedPlaylistId, pushHistoryLayer]
+  );
+
+  const openPlaylistDetail = useCallback(
+    (playlistId: string) => {
+      if (navSection !== 'library') {
+        setNavSection('library');
+        pushHistoryLayer('nav-library');
+      }
+      setLibraryTab('playlists');
+      if (selectedPlaylistId !== playlistId) {
+        pushHistoryLayer(`playlist-${playlistId}`);
+      }
+      setSelectedPlaylistId(playlistId);
+    },
+    [navSection, selectedPlaylistId, pushHistoryLayer]
+  );
 
   // Live Full-Length Search API debounced query + guest taste search learning
   useEffect(() => {
@@ -372,6 +609,7 @@ export default function App() {
       return;
     }
 
+    const effectiveQuery = mapDiscoveryChipToQuery(trimmed);
     const controller = new AbortController();
     setIsSearching(true);
     setSearchError(null);
@@ -379,7 +617,7 @@ export default function App() {
     const timer = window.setTimeout(async () => {
       try {
         setTasteProfile((prev) => recordSearchInTaste(prev, trimmed));
-        const results = await searchFullLengthTracks(trimmed, 20, controller.signal);
+        const results = await searchFullLengthTracks(effectiveQuery, 20, controller.signal);
         if (results.length > 0) {
           setSearchResults(results);
         } else {
@@ -449,11 +687,13 @@ export default function App() {
     remoteConfig.features.lyrics_enabled,
   ]);
 
-  // Record track play in Recent Played & Taste Profile
+  // Record track play in Recent Played (with timestamp & play count) + Taste Profile
   const recordRecentPlay = useCallback((track: Track) => {
     setRecentPlays((prev) => {
+      const existing = prev.find((item) => item.track.id === track.id);
+      const nextCount = (existing?.playCount || (existing ? 1 : 0)) + 1;
       const filtered = prev.filter((item) => item.track.id !== track.id);
-      return [{ track, playedAt: Date.now() }, ...filtered].slice(0, 12);
+      return [{ track, playedAt: Date.now(), playCount: nextCount }, ...filtered].slice(0, 40);
     });
     setTasteProfile((prev) => recordPlayInTaste(prev, track));
   }, []);
@@ -466,9 +706,13 @@ export default function App() {
     setTopMixes(plan.topMixes);
   }, [tasteProfile, recentPlays, favorites]);
 
-  // Core Play Track Handler (loads & plays synchronously + builds vibe-matched Up Next queue)
+  // Core Play Track Handler:
+  // 1) Immediately loads & plays inside tap handler to satisfy mobile autoplay policies
+  // 2) If track is a 30s iTunes preview/unverified, resolves full-length 320 kbps stream via exact title+artist match
+  // 3) Builds vibe-matched Up Next queue
   const playTrack = useCallback(
     (track: Track, customQueue?: Track[]) => {
+      activeTrackIdRef.current = track.id;
       const audio = audioRef.current;
       if (audio) {
         audio.src = track.audioUrl || getAmbientFallbackAudioUrl(1);
@@ -493,15 +737,50 @@ export default function App() {
       setIsPlaying(true);
       recordRecentPlay(track);
 
+      // Resolve full-length 320 kbps stream on demand if currently a 30s preview
+      if (track.source !== 'local' && (!track.isFullLength || track.source === 'itunes')) {
+        void resolveFullLengthTrack(track)
+          .then((resolved) => {
+            if (activeTrackIdRef.current !== track.id) return;
+            if (resolved.isFullLength && resolved.audioUrl && resolved.audioUrl !== track.audioUrl) {
+              setCurrentTrack(resolved);
+              setDuration(resolved.duration || track.duration);
+              setSearchResults((prev) =>
+                prev.map((item) => (item.id === track.id ? resolved : item))
+              );
+              setQueue((prev) =>
+                prev.map((item) => (item.id === track.id ? resolved : item))
+              );
+
+              const currentAudio = audioRef.current;
+              if (currentAudio) {
+                const resumeOffset =
+                  Number.isFinite(currentAudio.currentTime) && currentAudio.currentTime < 28
+                    ? currentAudio.currentTime
+                    : 0;
+                currentAudio.src = resolved.audioUrl;
+                currentAudio.load();
+                const restorePos = () => {
+                  if (resumeOffset > 0.5 && resumeOffset < (currentAudio.duration || 999)) {
+                    currentAudio.currentTime = resumeOffset;
+                  }
+                };
+                currentAudio.addEventListener('loadedmetadata', restorePos, { once: true });
+                if (isPlayingRef.current) {
+                  currentAudio.play().catch(() => undefined);
+                }
+              }
+            }
+          })
+          .catch(() => undefined);
+      }
+
       // Asynchronously fetch live vibe-matched related songs for seamless Up Next
       if (track.source !== 'local') {
         void fetchRelatedVibeTracks(track)
           .then((related) => {
-            if (related.length === 0) return;
-            setQueue((prev) => {
-              const merged = sortQueueByVibe(track, [...prev, ...related]);
-              return merged;
-            });
+            if (related.length === 0 || activeTrackIdRef.current !== track.id) return;
+            setQueue((prev) => sortQueueByVibe(track, [...prev, ...related]));
           })
           .catch(() => undefined);
       }
@@ -765,10 +1044,203 @@ export default function App() {
     [showToast]
   );
 
-  const openAppDialog = useCallback((track?: Track | null) => {
-    setOpenInAppTrack(track ?? null);
-    setShowOpenInApp(true);
+  const openAppDialog = useCallback(
+    (track?: Track | null) => {
+      setOpenInAppTrack(track ?? null);
+      if (!showOpenInApp) pushHistoryLayer('openInApp');
+      setShowOpenInApp(true);
+    },
+    [showOpenInApp, pushHistoryLayer]
+  );
+
+  // Playlist CRUD Actions
+  const handleCreatePlaylist = useCallback(
+    (name: string, description: string, seedTrack?: Track | null) => {
+      const now = Date.now();
+      const newPlaylist: UserPlaylist = {
+        id: `pl-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        description: description || undefined,
+        tracks: seedTrack ? [seedTrack] : [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      setUserPlaylists((prev) => [newPlaylist, ...prev]);
+      showToast(
+        seedTrack ? `Created "${name}" & added "${seedTrack.title}"` : `Created playlist "${name}"`
+      );
+    },
+    [showToast]
+  );
+
+  const handleToggleTrackInPlaylist = useCallback(
+    (playlistId: string, track: Track) => {
+      setUserPlaylists((prev) =>
+        prev.map((pl) => {
+          if (pl.id !== playlistId) return pl;
+          const exists = pl.tracks.some((t) => t.id === track.id);
+          showToast(
+            exists
+              ? `Removed "${track.title}" from "${pl.name}"`
+              : `Added "${track.title}" to "${pl.name}"`
+          );
+          return {
+            ...pl,
+            tracks: exists ? pl.tracks.filter((t) => t.id !== track.id) : [track, ...pl.tracks],
+            updatedAt: Date.now(),
+          };
+        })
+      );
+    },
+    [showToast]
+  );
+
+  const handleDeletePlaylist = useCallback(
+    (playlistId: string) => {
+      setUserPlaylists((prev) => prev.filter((p) => p.id !== playlistId));
+      if (selectedPlaylistId === playlistId) {
+        closeOverlayCleanly(() => setSelectedPlaylistId(null));
+      }
+      showToast('Playlist deleted');
+    },
+    [selectedPlaylistId, closeOverlayCleanly, showToast]
+  );
+
+  // Export / Import JSON Library Backup & Google Drive AppData Sync
+  const buildBackupPayload = useCallback(
+    (): LibraryBackupPayload => ({
+      version: 1,
+      exportedAt: Date.now(),
+      displayName,
+      quality: audioQuality,
+      favorites,
+      playlists: userPlaylists.map((pl) => ({
+        ...pl,
+        tracks: pl.tracks.filter((t) => t.source !== 'local'),
+      })),
+      recentPlays: recentPlays.filter((r) => r.track.source !== 'local').slice(0, 40),
+      tasteProfile,
+    }),
+    [displayName, audioQuality, favorites, userPlaylists, recentPlays, tasteProfile]
+  );
+
+  const applyBackupPayload = useCallback((payload: LibraryBackupPayload) => {
+    if (payload.displayName) setDisplayName(payload.displayName);
+    if (payload.quality) setAudioQuality(payload.quality);
+    if (Array.isArray(payload.favorites)) setFavorites(payload.favorites);
+    if (Array.isArray(payload.playlists)) setUserPlaylists(payload.playlists);
+    if (Array.isArray(payload.recentPlays)) setRecentPlays(payload.recentPlays);
+    if (payload.tasteProfile) {
+      setTasteProfile(payload.tasteProfile);
+      saveTasteProfile(payload.tasteProfile);
+    }
   }, []);
+
+  const handleExportBackup = useCallback(() => {
+    const payload = buildBackupPayload();
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `alisa-beats-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Exported library backup (.json)');
+  }, [buildBackupPayload, showToast]);
+
+  const handleImportBackupFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as LibraryBackupPayload;
+        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.favorites)) {
+          showToast('Invalid Alisa Beats backup file');
+          return;
+        }
+        applyBackupPayload(parsed);
+        showToast('Library backup imported successfully');
+      } catch {
+        showToast('Could not read backup JSON file');
+      }
+    },
+    [applyBackupPayload, showToast]
+  );
+
+  const handleGoogleSignIn = useCallback(async () => {
+    setIsSyncingDrive(true);
+    try {
+      const user = await signInWithGoogleDrive();
+      setGoogleUser(user);
+      if (user.name) setDisplayName(user.name);
+      showToast(`Signed in as ${user.name}`);
+      // Auto-check Drive backup when signing in
+      const remote = await restoreLibraryFromGoogleDrive(user.accessToken).catch(() => null);
+      if (remote && (remote.playlists?.length || remote.favorites?.length)) {
+        applyBackupPayload(remote);
+        setLastSyncedAt(Date.now());
+        showToast('Restored library from Google Drive');
+      }
+    } catch (err) {
+      showToast((err as Error).message || 'Google Sign-In failed');
+    } finally {
+      setIsSyncingDrive(false);
+    }
+  }, [applyBackupPayload, showToast]);
+
+  const handleGoogleSignOut = useCallback(() => {
+    signOutGoogleUser(googleUser?.accessToken);
+    setGoogleUser(null);
+    showToast('Signed out of Google');
+  }, [googleUser, showToast]);
+
+  const handleSyncToDrive = useCallback(async () => {
+    if (!googleUser) return;
+    setIsSyncingDrive(true);
+    try {
+      await syncLibraryToGoogleDrive(googleUser.accessToken, buildBackupPayload());
+      const now = Date.now();
+      setLastSyncedAt(now);
+      localStorage.setItem(STORAGE_KEYS.LAST_SYNCED, String(now));
+      showToast('Library synced to Google Drive');
+    } catch (err) {
+      if ((err as Error).message === 'SESSION_EXPIRED') {
+        signOutGoogleUser(googleUser.accessToken);
+        setGoogleUser(null);
+        showToast('Google session expired — please sign in again');
+      } else {
+        showToast((err as Error).message || 'Drive sync failed');
+      }
+    } finally {
+      setIsSyncingDrive(false);
+    }
+  }, [googleUser, buildBackupPayload, showToast]);
+
+  const handleRestoreFromDrive = useCallback(async () => {
+    if (!googleUser) return;
+    setIsSyncingDrive(true);
+    try {
+      const remote = await restoreLibraryFromGoogleDrive(googleUser.accessToken);
+      if (!remote) {
+        showToast('No cloud backup found yet in Drive');
+        return;
+      }
+      applyBackupPayload(remote);
+      const now = Date.now();
+      setLastSyncedAt(now);
+      localStorage.setItem(STORAGE_KEYS.LAST_SYNCED, String(now));
+      showToast('Restored library from Google Drive');
+    } catch (err) {
+      if ((err as Error).message === 'SESSION_EXPIRED') {
+        signOutGoogleUser(googleUser.accessToken);
+        setGoogleUser(null);
+        showToast('Google session expired — please sign in again');
+      } else {
+        showToast((err as Error).message || 'Drive restore failed');
+      }
+    } finally {
+      setIsSyncingDrive(false);
+    }
+  }, [googleUser, applyBackupPayload, showToast]);
 
   // Compute 3-line synced lyrics window for Featured Hero
   const activeLyricIndex = useMemo(() => {
@@ -793,6 +1265,13 @@ export default function App() {
     }));
   }, [lyrics, activeLyricIndex]);
 
+  const exploreChips = useMemo(() => getPersonalizedExploreChips(tasteProfile), [tasteProfile]);
+
+  const selectedPlaylist = useMemo(
+    () => userPlaylists.find((pl) => pl.id === selectedPlaylistId) || null,
+    [userPlaylists, selectedPlaylistId]
+  );
+
   // Derived lists from dynamic live feed
   const chartTracks = useMemo(() => {
     if (chartTab === 'new') {
@@ -804,21 +1283,6 @@ export default function App() {
   const newReleaseTracks = useMemo(() => {
     return liveNewReleases.length > 0 ? liveNewReleases : catalog;
   }, [liveNewReleases, catalog]);
-
-  const libraryTracks = useMemo(() => {
-    if (libraryTab === 'local') return localTracks;
-    if (libraryTab === 'favorites') return favorites;
-    if (libraryTab === 'recent') return recentPlays.map((r) => r.track);
-    const seen = new Set<string>();
-    const combined: Track[] = [];
-    for (const t of [...localTracks, ...favorites, ...catalog]) {
-      if (!seen.has(t.id)) {
-        seen.add(t.id);
-        combined.push(t);
-      }
-    }
-    return combined;
-  }, [libraryTab, localTracks, favorites, recentPlays, catalog]);
 
   const safeDuration = Math.max(duration || currentTrack?.duration || 30, 1);
   const progressPct = Math.min(100, Math.max(0, (currentTime / safeDuration) * 100));
@@ -867,7 +1331,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => {
-            setNavSection('overview');
+            navigateToSection('overview');
             setSearchQuery('');
           }}
           className="flex items-center gap-2.5 shrink-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pink-300 rounded-xl pr-1"
@@ -880,16 +1344,16 @@ export default function App() {
           </span>
         </button>
 
-        {/* Centered Search Input (Tablet & Desktop) */}
+        {/* Centered Search Input (Tablet & Desktop, type="text" prevents duplicate clear button) */}
         <div className="hidden sm:flex flex-1 max-w-md relative">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
-            type="search"
+            type="text"
             value={searchQuery}
             onChange={(e) => {
               setSearchQuery(e.target.value);
               if (e.target.value.trim() && navSection !== 'explore') {
-                setNavSection('explore');
+                navigateToSection('explore');
               }
             }}
             placeholder="Search music, artist, albums..."
@@ -944,13 +1408,14 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setShowAccountDrawer(true)}
+            onClick={openAccountDrawerPanel}
             className="w-10 h-10 rounded-xl overflow-hidden border border-[rgba(244,180,224,0.38)] shadow-[0_0_18px_rgba(249,168,212,0.24)] hover:border-pink-300/75 transition-colors shrink-0 bg-[#131126]"
             aria-label="Open account and settings"
             title={displayName}
           >
             <img
-              src="./icon.png?v=2"
+              src={googleUser?.picture || './icon.png?v=2'}
+              referrerPolicy="no-referrer"
               alt={displayName}
               className="w-full h-full object-cover"
             />
@@ -976,7 +1441,7 @@ export default function App() {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setNavSection(item.id)}
+                    onClick={() => navigateToSection(item.id)}
                     className={`relative w-full min-h-[42px] px-3 rounded-xl flex items-center justify-center lg:justify-start gap-3 text-sm font-medium transition-colors whitespace-nowrap ${
                       active
                         ? 'bg-white/[0.08] text-white'
@@ -998,32 +1463,67 @@ export default function App() {
               })}
             </nav>
 
-            {/* YOUR PLAYLISTS */}
+            {/* YOUR PLAYLISTS (Mirrors custom user playlists + quick New Playlist + neutral discovery) */}
             <div className="hidden lg:block px-4">
-              <p className="text-[11px] font-semibold tracking-[0.14em] text-slate-400 uppercase mb-2.5">
-                Your Playlists
-              </p>
+              <div className="flex items-center justify-between mb-2.5">
+                <p className="text-[11px] font-semibold tracking-[0.14em] text-slate-400 uppercase">
+                  Your Playlists
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openCreatePlaylistModal(null)}
+                  className="w-6 h-6 rounded-md flex items-center justify-center text-slate-400 hover:text-pink-200 hover:bg-white/10 transition-colors"
+                  aria-label="Create playlist"
+                  title="New Playlist"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
               <div className="space-y-1">
-                {SIDEBAR_PLAYLISTS.map((pl) => {
-                  const active = activePlaylistId === pl.id;
+                {userPlaylists.map((pl) => {
+                  const active = navSection === 'library' && selectedPlaylistId === pl.id;
                   return (
                     <button
                       key={pl.id}
                       type="button"
-                      onClick={async () => {
+                      onClick={() => {
+                        setSearchQuery('');
+                        openPlaylistDetail(pl.id);
+                      }}
+                      className={`w-full text-left px-2.5 py-2 rounded-lg text-xs font-medium transition-colors flex items-center justify-between gap-2 ${
+                        active
+                          ? 'text-pink-200 bg-pink-400/10'
+                          : 'text-slate-200 hover:text-white hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <span className="truncate">{pl.name}</span>
+                      <span className="text-[10px] font-mono-tabular text-slate-500 shrink-0">
+                        {pl.tracks.length}
+                      </span>
+                    </button>
+                  );
+                })}
+
+                {SIDEBAR_PLAYLISTS.map((pl) => {
+                  const active = activePlaylistId === pl.id && navSection !== 'library';
+                  return (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onClick={() => {
                         setActivePlaylistId(pl.id);
                         if (!pl.query) {
                           setSearchQuery('');
-                          setNavSection('overview');
+                          navigateToSection('overview');
                           return;
                         }
                         setSearchQuery(pl.query);
-                        setNavSection('explore');
+                        navigateToSection('explore');
                       }}
                       className={`w-full text-left px-2.5 py-2 rounded-lg text-xs font-medium transition-colors truncate ${
                         active
                           ? 'text-pink-200 bg-pink-400/10'
-                          : 'text-slate-300 hover:text-white hover:bg-white/[0.04]'
+                          : 'text-slate-400 hover:text-white hover:bg-white/[0.04]'
                       }`}
                     >
                       {pl.label}
@@ -1099,7 +1599,7 @@ export default function App() {
           <div className="px-2 lg:px-3 pt-4 border-t border-white/10">
             <button
               type="button"
-              onClick={() => setShowAccountDrawer(true)}
+              onClick={openAccountDrawerPanel}
               className="w-full min-h-[42px] px-3 rounded-xl flex items-center justify-center lg:justify-start gap-3 text-sm font-medium text-slate-300 hover:text-white hover:bg-white/[0.06] transition-colors"
             >
               <Settings className="w-4 h-4 shrink-0 text-slate-400" />
@@ -1272,7 +1772,7 @@ export default function App() {
 
                             <button
                               type="button"
-                              onClick={() => setShowFullPlayer(true)}
+                              onClick={openFullPlayerModal}
                               className="h-11 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
                             >
                               <Maximize2 className="w-3.5 h-3.5 text-sky-200" />
@@ -1281,7 +1781,7 @@ export default function App() {
 
                             <button
                               type="button"
-                              onClick={() => setOptionsTrack(currentTrack)}
+                              onClick={() => openOptionsModal(currentTrack)}
                               className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] flex items-center justify-center text-slate-200 transition-colors"
                               aria-label="Featured track options"
                             >
@@ -1297,7 +1797,7 @@ export default function App() {
                               <span>Synced Lyrics</span>
                               <button
                                 type="button"
-                                onClick={() => setShowFullPlayer(true)}
+                                onClick={openFullPlayerModal}
                                 className="text-slate-300 hover:text-white transition-colors"
                               >
                                 Expand
@@ -1489,21 +1989,22 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Mobile Search Box */}
+                  {/* Mobile Search Box (type="text" avoids browser native duplicate clear icon) */}
                   <div className="sm:hidden relative">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
-                      type="search"
+                      type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       placeholder="Search music, artist, albums..."
-                      className="w-full h-11 pl-10 pr-9 rounded-2xl bg-white/[0.06] border border-[rgba(244,180,224,0.22)] text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-pink-300/60"
+                      aria-label="Search music, artist, albums"
+                      className="w-full h-11 pl-10 pr-10 rounded-2xl bg-white/[0.06] border border-[rgba(244,180,224,0.22)] text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-pink-300/60"
                     />
                     {searchQuery && (
                       <button
                         type="button"
                         onClick={() => setSearchQuery('')}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center text-slate-400 hover:text-white"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-slate-400 hover:text-white"
                         aria-label="Clear search"
                       >
                         <X className="w-4 h-4" />
@@ -1511,24 +2012,22 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Quick Mood / Artist Pills */}
+                  {/* Neutral -> Auto-Personalized Taste Discovery Chips */}
                   <div className="flex items-center gap-2 overflow-x-auto ab-scrollbar pb-1">
-                    {['Trending Hindi', 'Bengali Hits', 'Arijit Singh', 'The Weeknd', 'Billie Eilish', 'YOASOBI'].map(
-                      (term) => (
-                        <button
-                          key={term}
-                          type="button"
-                          onClick={() => setSearchQuery(term)}
-                          className={`px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
-                            searchQuery.toLowerCase() === term.toLowerCase()
-                              ? 'ab-accent-gradient text-[#090814] font-semibold'
-                              : 'bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-slate-200'
-                          }`}
-                        >
-                          {term}
-                        </button>
-                      )
-                    )}
+                    {exploreChips.map((term) => (
+                      <button
+                        key={term}
+                        type="button"
+                        onClick={() => setSearchQuery(term)}
+                        className={`px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
+                          searchQuery.toLowerCase() === term.toLowerCase()
+                            ? 'ab-accent-gradient text-[#090814] font-semibold'
+                            : 'bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-slate-200'
+                        }`}
+                      >
+                        {term}
+                      </button>
+                    ))}
                   </div>
 
                   {/* Results List */}
@@ -1583,7 +2082,7 @@ export default function App() {
                                   {track.title}
                                 </p>
                                 <p className="text-xs text-slate-400 truncate">
-                                  {track.artist} · {track.album}
+                                  {track.artist} · {getQualityBadgeText(track)}
                                 </p>
                               </div>
                             </button>
@@ -1608,7 +2107,7 @@ export default function App() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setOptionsTrack(track)}
+                                onClick={() => openOptionsModal(track)}
                                 className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                                 aria-label="Track options"
                               >
@@ -1623,140 +2122,537 @@ export default function App() {
                 </section>
               )}
 
-              {/* MY LIBRARY VIEW */}
+              {/* MY LIBRARY VIEW (4 Tabs: Playlists, Liked, History, Local + Playlist Detail) */}
               {navSection === 'library' && !searchQuery.trim() && (
                 <section aria-label="My Library" className="space-y-5">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h1 className="font-display text-2xl font-bold text-white">My Library</h1>
-                      <p className="text-xs text-slate-400 mt-0.5">
-                        Saved favorites, local audio files, and listening history
-                      </p>
-                    </div>
-                    {remoteConfig.features.local_player_enabled && (
+                  {selectedPlaylist ? (
+                    /* PLAYLIST DETAIL VIEW */
+                    <div className="space-y-5">
                       <button
                         type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="h-10 px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs sm:text-sm flex items-center gap-2 whitespace-nowrap"
+                        onClick={() => closeOverlayCleanly(() => setSelectedPlaylistId(null))}
+                        className="inline-flex items-center gap-2 text-xs font-medium text-slate-300 hover:text-white transition-colors"
                       >
-                        <FolderPlus className="w-4 h-4" />
-                        <span>Add Local Audio</span>
+                        <ArrowLeft className="w-4 h-4" />
+                        <span>Back to Playlists</span>
                       </button>
-                    )}
-                  </div>
 
-                  {/* Segmented Library Filter */}
-                  <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-white/[0.05] border border-white/10">
-                    {(
-                      [
-                        { id: 'all', label: 'All' },
-                        { id: 'local', label: `Local (${localTracks.length})` },
-                        { id: 'favorites', label: `Favorites (${favorites.length})` },
-                        { id: 'recent', label: 'Recent' },
-                      ] as const
-                    ).map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setLibraryTab(tab.id)}
-                        className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-                          libraryTab === tab.id
-                            ? 'ab-accent-gradient text-[#090814] font-semibold'
-                            : 'text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
-                  </div>
+                      <div className="rounded-3xl ab-glass p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div className="flex items-center gap-4 min-w-0">
+                          <TrackArtwork
+                            src={selectedPlaylist.tracks[0]?.artwork || ARTWORK_ASSETS.midnight}
+                            fallbackSrc={ARTWORK_ASSETS.midnight}
+                            alt={selectedPlaylist.name}
+                            className="w-20 h-20 shadow-lg"
+                            roundedClass="rounded-2xl"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-pink-200/85">
+                              Custom Playlist
+                            </p>
+                            <h1 className="font-display text-2xl font-bold text-white truncate">
+                              {selectedPlaylist.name}
+                            </h1>
+                            <p className="text-xs text-slate-400 truncate mt-0.5">
+                              {selectedPlaylist.description
+                                ? `${selectedPlaylist.description} · `
+                                : ''}
+                              {selectedPlaylist.tracks.length} song
+                              {selectedPlaylist.tracks.length === 1 ? '' : 's'}
+                            </p>
+                          </div>
+                        </div>
 
-                  {libraryTracks.length === 0 ? (
-                    <div className="rounded-2xl ab-glass p-8 text-center space-y-3">
-                      <Music2 className="w-8 h-8 text-pink-300 mx-auto" />
-                      <p className="text-sm text-slate-300">
-                        {libraryTab === 'local'
-                          ? 'No local audio files added yet. Pick .mp3, .flac, .wav, .m4a, or .ogg files from your device.'
-                          : 'No tracks in this view yet.'}
-                      </p>
-                      {libraryTab === 'local' && remoteConfig.features.local_player_enabled && (
-                        <button
-                          type="button"
-                          onClick={() => fileInputRef.current?.click()}
-                          className="h-10 px-4 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-2"
-                        >
-                          <Upload className="w-4 h-4 text-pink-300" />
-                          <span>Select Audio Files</span>
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={selectedPlaylist.tracks.length === 0}
+                            onClick={() => {
+                              if (selectedPlaylist.tracks.length > 0) {
+                                playTrack(selectedPlaylist.tracks[0], selectedPlaylist.tracks);
+                              }
+                            }}
+                            className="h-10 px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs flex items-center gap-1.5 disabled:opacity-40"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            <span>Play All</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={selectedPlaylist.tracks.length === 0}
+                            onClick={() => {
+                              if (selectedPlaylist.tracks.length > 0) {
+                                const shuffled = [...selectedPlaylist.tracks].sort(
+                                  () => Math.random() - 0.5
+                                );
+                                setShuffle(true);
+                                playTrack(shuffled[0], shuffled);
+                              }
+                            }}
+                            className="h-10 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-40"
+                          >
+                            <Shuffle className="w-3.5 h-3.5 text-pink-300" />
+                            <span>Shuffle</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePlaylist(selectedPlaylist.id)}
+                            className="h-10 px-3.5 rounded-full bg-rose-500/10 hover:bg-rose-500/20 border border-rose-400/30 text-xs font-medium text-rose-200 flex items-center gap-1.5"
+                            aria-label="Delete playlist"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {selectedPlaylist.tracks.length === 0 ? (
+                        <div className="rounded-2xl ab-glass p-8 text-center space-y-2">
+                          <ListMusic className="w-8 h-8 text-pink-300 mx-auto" />
+                          <p className="text-sm text-slate-300">
+                            This playlist is empty. Tap the 3-dot (⋮) menu on any track to add
+                            songs here.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="rounded-2xl ab-glass divide-y divide-white/10 overflow-hidden">
+                          {selectedPlaylist.tracks.map((track) => {
+                            const active = currentTrack?.id === track.id;
+                            return (
+                              <div
+                                key={track.id}
+                                className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
+                                  active ? 'bg-pink-400/10' : ''
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => playTrack(track, selectedPlaylist.tracks)}
+                                  className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                                >
+                                  <TrackArtwork
+                                    src={track.artwork}
+                                    fallbackSrc={track.fallbackArtwork}
+                                    alt={track.title}
+                                    className="w-11 h-11"
+                                    roundedClass="rounded-xl"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <p
+                                      className={`text-sm font-semibold truncate ${
+                                        active ? 'text-pink-200' : 'text-white'
+                                      }`}
+                                    >
+                                      {track.title}
+                                    </p>
+                                    <p className="text-xs text-slate-400 truncate">
+                                      {track.artist} · {getQualityBadgeText(track)}
+                                    </p>
+                                  </div>
+                                </button>
+
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <span className="hidden sm:inline text-xs font-mono-tabular text-slate-400 mr-1">
+                                    {formatDuration(track.duration)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleToggleTrackInPlaylist(selectedPlaylist.id, track)
+                                    }
+                                    className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-rose-300 hover:bg-white/10"
+                                    aria-label={`Remove ${track.title} from playlist`}
+                                    title="Remove from playlist"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openOptionsModal(track)}
+                                    className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                                    aria-label="Track options"
+                                  >
+                                    <MoreVertical className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
                       )}
                     </div>
                   ) : (
-                    <div className="rounded-2xl ab-glass divide-y divide-white/10 overflow-hidden">
-                      {libraryTracks.map((track) => {
-                        const active = currentTrack?.id === track.id;
-                        return (
-                          <div
-                            key={track.id}
-                            className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
-                              active ? 'bg-pink-400/10' : ''
-                            }`}
-                          >
+                    /* LIBRARY 4-TAB VIEW */
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h1 className="font-display text-2xl font-bold text-white">My Library</h1>
+                          <p className="text-xs text-slate-400 mt-0.5">
+                            Playlists, liked tracks, chronological history, and local audio files
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {libraryTab === 'playlists' && (
                             <button
                               type="button"
-                              onClick={() => playTrack(track, libraryTracks)}
-                              className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                              onClick={() => openCreatePlaylistModal(null)}
+                              className="h-10 px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs sm:text-sm flex items-center gap-2 whitespace-nowrap"
                             >
-                              <TrackArtwork
-                                src={track.artwork}
-                                fallbackSrc={track.fallbackArtwork}
-                                alt={track.title}
-                                className="w-11 h-11"
-                                roundedClass="rounded-xl"
-                              />
-                              <div className="min-w-0 flex-1">
-                                <p
-                                  className={`text-sm font-semibold truncate ${
-                                    active ? 'text-pink-200' : 'text-white'
+                              <ListPlus className="w-4 h-4" />
+                              <span>New Playlist</span>
+                            </button>
+                          )}
+                          {libraryTab === 'local' && remoteConfig.features.local_player_enabled && (
+                            <button
+                              type="button"
+                              onClick={() => fileInputRef.current?.click()}
+                              className="h-10 px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs sm:text-sm flex items-center gap-2 whitespace-nowrap"
+                            >
+                              <FolderPlus className="w-4 h-4" />
+                              <span>Add Local Audio</span>
+                            </button>
+                          )}
+                          {libraryTab === 'history' && recentPlays.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const emptyProfile = createEmptyTasteProfile();
+                                setRecentPlays([]);
+                                setTasteProfile(emptyProfile);
+                                saveTasteProfile(emptyProfile);
+                                localStorage.removeItem(STORAGE_KEYS.RECENT);
+                                showToast('Play history cleared');
+                              }}
+                              className="h-10 px-4 rounded-full bg-rose-500/10 hover:bg-rose-500/20 border border-rose-400/30 text-xs font-semibold text-rose-200 flex items-center gap-2 whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Clear History</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* 4 Clean Library Tabs: Playlists, Liked, History, Local */}
+                      <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-white/[0.05] border border-white/10">
+                        {(
+                          [
+                            { id: 'playlists', label: `Playlists (${userPlaylists.length})` },
+                            { id: 'liked', label: `Liked (${favorites.length})` },
+                            { id: 'history', label: `History (${recentPlays.length})` },
+                            { id: 'local', label: `Local (${localTracks.length})` },
+                          ] as const
+                        ).map((tab) => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setLibraryTab(tab.id)}
+                            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                              libraryTab === tab.id
+                                ? 'ab-accent-gradient text-[#090814] font-semibold'
+                                : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* TAB 1: PLAYLISTS */}
+                      {libraryTab === 'playlists' && (
+                        userPlaylists.length === 0 ? (
+                          <div className="rounded-2xl ab-glass p-8 text-center space-y-3">
+                            <ListMusic className="w-8 h-8 text-pink-300 mx-auto" />
+                            <p className="text-sm text-slate-300">
+                              No custom playlists yet. Create one to organize your favorite tracks.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => openCreatePlaylistModal(null)}
+                              className="h-10 px-4 rounded-full ab-accent-gradient text-[#090814] text-xs font-semibold inline-flex items-center gap-2"
+                            >
+                              <ListPlus className="w-4 h-4" />
+                              <span>Create New Playlist</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                            {userPlaylists.map((pl) => (
+                              <div
+                                key={pl.id}
+                                onClick={() => openPlaylistDetail(pl.id)}
+                                role="button"
+                                tabIndex={0}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    openPlaylistDetail(pl.id);
+                                  }
+                                }}
+                                className="group ab-glass hover:bg-white/[0.08] rounded-2xl p-3 flex items-center justify-between gap-3 cursor-pointer transition-colors"
+                              >
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                  <TrackArtwork
+                                    src={pl.tracks[0]?.artwork || ARTWORK_ASSETS.midnight}
+                                    fallbackSrc={ARTWORK_ASSETS.midnight}
+                                    alt={pl.name}
+                                    className="w-14 h-14"
+                                    roundedClass="rounded-xl"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-sm font-semibold text-white truncate">
+                                      {pl.name}
+                                    </p>
+                                    <p className="text-xs text-slate-400 truncate">
+                                      {pl.tracks.length} song{pl.tracks.length === 1 ? '' : 's'}
+                                      {pl.description ? ` · ${pl.description}` : ''}
+                                    </p>
+                                  </div>
+                                </div>
+                                <span className="w-9 h-9 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center shrink-0">
+                                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )
+                      )}
+
+                      {/* TAB 2: LIKED */}
+                      {libraryTab === 'liked' && (
+                        favorites.length === 0 ? (
+                          <div className="rounded-2xl ab-glass p-8 text-center space-y-2">
+                            <Heart className="w-8 h-8 text-pink-300 mx-auto" />
+                            <p className="text-sm text-slate-300">
+                              Tap the heart on any song to save it to your Liked library.
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="rounded-2xl ab-glass divide-y divide-white/10 overflow-hidden">
+                            {favorites.map((track) => {
+                              const active = currentTrack?.id === track.id;
+                              return (
+                                <div
+                                  key={track.id}
+                                  className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
+                                    active ? 'bg-pink-400/10' : ''
                                   }`}
                                 >
-                                  {track.title}
-                                </p>
-                                <p className="text-xs text-slate-400 truncate">
-                                  {track.artist} · {track.source === 'local' ? 'Local File' : track.album}
-                                </p>
-                              </div>
-                            </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => playTrack(track, favorites)}
+                                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                                  >
+                                    <TrackArtwork
+                                      src={track.artwork}
+                                      fallbackSrc={track.fallbackArtwork}
+                                      alt={track.title}
+                                      className="w-11 h-11"
+                                      roundedClass="rounded-xl"
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <p
+                                        className={`text-sm font-semibold truncate ${
+                                          active ? 'text-pink-200' : 'text-white'
+                                        }`}
+                                      >
+                                        {track.title}
+                                      </p>
+                                      <p className="text-xs text-slate-400 truncate">
+                                        {track.artist} · {getQualityBadgeText(track)}
+                                      </p>
+                                    </div>
+                                  </button>
 
-                            <div className="flex items-center gap-1 shrink-0">
-                              <span className="hidden sm:inline text-xs font-mono-tabular text-slate-400 mr-2">
-                                {formatDuration(track.duration)}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => toggleFavorite(track)}
-                                className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-white/10"
-                                aria-label="Favorite track"
-                              >
-                                <Heart
-                                  className={`w-4 h-4 ${
-                                    favoriteIds.has(track.id)
-                                      ? 'fill-pink-300 text-pink-300'
-                                      : 'text-slate-400'
-                                  }`}
-                                />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setOptionsTrack(track)}
-                                className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
-                                aria-label="Track options"
-                              >
-                                <MoreVertical className="w-4 h-4" />
-                              </button>
-                            </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <span className="hidden sm:inline text-xs font-mono-tabular text-slate-400 mr-2">
+                                      {formatDuration(track.duration)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleFavorite(track)}
+                                      className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-white/10"
+                                      aria-label="Favorite track"
+                                    >
+                                      <Heart className="w-4 h-4 fill-pink-300 text-pink-300" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openOptionsModal(track)}
+                                      className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                                      aria-label="Track options"
+                                    >
+                                      <MoreVertical className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
-                        );
-                      })}
-                    </div>
+                        )
+                      )}
+
+                      {/* TAB 3: HISTORY (Chronological with timestamp & play count) */}
+                      {libraryTab === 'history' && (
+                        recentPlays.length === 0 ? (
+                          <div className="rounded-2xl ab-glass p-8 text-center space-y-2">
+                            <Clock className="w-8 h-8 text-pink-300 mx-auto" />
+                            <p className="text-sm text-slate-300">
+                              Tracks you play will be logged here with play counts and timestamps.
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="rounded-2xl ab-glass divide-y divide-white/10 overflow-hidden">
+                            {recentPlays.map((entry) => {
+                              const active = currentTrack?.id === entry.track.id;
+                              const count = entry.playCount || 1;
+                              return (
+                                <div
+                                  key={`${entry.track.id}-${entry.playedAt}`}
+                                  className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
+                                    active ? 'bg-pink-400/10' : ''
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      playTrack(
+                                        entry.track,
+                                        recentPlays.map((r) => r.track)
+                                      )
+                                    }
+                                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                                  >
+                                    <TrackArtwork
+                                      src={entry.track.artwork}
+                                      fallbackSrc={entry.track.fallbackArtwork}
+                                      alt={entry.track.title}
+                                      className="w-11 h-11"
+                                      roundedClass="rounded-xl"
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <p
+                                        className={`text-sm font-semibold truncate ${
+                                          active ? 'text-pink-200' : 'text-white'
+                                        }`}
+                                      >
+                                        {entry.track.title}
+                                      </p>
+                                      <p className="text-xs text-slate-400 truncate">
+                                        {entry.track.artist} · {count}× played ·{' '}
+                                        {formatRelativeTime(entry.playedAt, relativeNow)}
+                                      </p>
+                                    </div>
+                                  </button>
+
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleFavorite(entry.track)}
+                                      className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-white/10"
+                                      aria-label="Favorite track"
+                                    >
+                                      <Heart
+                                        className={`w-4 h-4 ${
+                                          favoriteIds.has(entry.track.id)
+                                            ? 'fill-pink-300 text-pink-300'
+                                            : 'text-slate-400'
+                                        }`}
+                                      />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openOptionsModal(entry.track)}
+                                      className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                                      aria-label="Track options"
+                                    >
+                                      <MoreVertical className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )
+                      )}
+
+                      {/* TAB 4: LOCAL */}
+                      {libraryTab === 'local' && (
+                        localTracks.length === 0 ? (
+                          <div className="rounded-2xl ab-glass p-8 text-center space-y-3">
+                            <Music2 className="w-8 h-8 text-pink-300 mx-auto" />
+                            <p className="text-sm text-slate-300">
+                              No local audio files added yet. Pick .mp3, .flac, .wav, .m4a, or .ogg
+                              files from your device.
+                            </p>
+                            {remoteConfig.features.local_player_enabled && (
+                              <button
+                                type="button"
+                                onClick={() => fileInputRef.current?.click()}
+                                className="h-10 px-4 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-2"
+                              >
+                                <Upload className="w-4 h-4 text-pink-300" />
+                                <span>Select Audio Files</span>
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="rounded-2xl ab-glass divide-y divide-white/10 overflow-hidden">
+                            {localTracks.map((track) => {
+                              const active = currentTrack?.id === track.id;
+                              return (
+                                <div
+                                  key={track.id}
+                                  className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
+                                    active ? 'bg-pink-400/10' : ''
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => playTrack(track, localTracks)}
+                                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                                  >
+                                    <TrackArtwork
+                                      src={track.artwork}
+                                      fallbackSrc={track.fallbackArtwork}
+                                      alt={track.title}
+                                      className="w-11 h-11"
+                                      roundedClass="rounded-xl"
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <p
+                                        className={`text-sm font-semibold truncate ${
+                                          active ? 'text-pink-200' : 'text-white'
+                                        }`}
+                                      >
+                                        {track.title}
+                                      </p>
+                                      <p className="text-xs text-slate-400 truncate">
+                                        {track.artist} · Local Audio
+                                      </p>
+                                    </div>
+                                  </button>
+
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <span className="hidden sm:inline text-xs font-mono-tabular text-slate-400 mr-2">
+                                      {formatDuration(track.duration)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => openOptionsModal(track)}
+                                      className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                                      aria-label="Track options"
+                                    >
+                                      <MoreVertical className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )
+                      )}
+                    </>
                   )}
                 </section>
               )}
@@ -1851,7 +2747,7 @@ export default function App() {
                             </span>
                             <button
                               type="button"
-                              onClick={() => setOptionsTrack(track)}
+                              onClick={() => openOptionsModal(track)}
                               className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                               aria-label={`Options for ${track.title}`}
                             >
@@ -1913,7 +2809,7 @@ export default function App() {
                           </span>
                           <button
                             type="button"
-                            onClick={() => setOptionsTrack(entry.track)}
+                            onClick={() => openOptionsModal(entry.track)}
                             className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                             aria-label={`Options for ${entry.track.title}`}
                           >
@@ -1940,7 +2836,7 @@ export default function App() {
         <div className="flex items-center gap-3 min-w-0 w-[260px] lg:w-[300px]">
           <button
             type="button"
-            onClick={() => setShowFullPlayer(true)}
+            onClick={openFullPlayerModal}
             className="shrink-0 rounded-xl overflow-hidden hover:opacity-90 transition-opacity"
             aria-label="Open full screen player"
           >
@@ -1955,7 +2851,7 @@ export default function App() {
           <div className="min-w-0 flex-1">
             <button
               type="button"
-              onClick={() => setShowFullPlayer(true)}
+              onClick={openFullPlayerModal}
               className="block w-full text-left text-sm font-semibold text-white truncate hover:text-pink-200 transition-colors"
             >
               {currentTrack.title}
@@ -2101,7 +2997,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setShowFullPlayer(true)}
+            onClick={openFullPlayerModal}
             className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/10"
             aria-label="Expand full player"
           >
@@ -2110,7 +3006,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setOptionsTrack(currentTrack)}
+            onClick={() => openOptionsModal(currentTrack)}
             className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/10"
             aria-label="Current track options"
           >
@@ -2127,7 +3023,7 @@ export default function App() {
         <div className="mx-3 mb-2 rounded-2xl bg-[#131126]/95 backdrop-blur-xl border border-[rgba(244,180,224,0.24)] shadow-[0_10px_32px_rgba(0,0,0,0.55)] px-3 py-2 flex items-center justify-between gap-2.5">
           <button
             type="button"
-            onClick={() => setShowFullPlayer(true)}
+            onClick={openFullPlayerModal}
             className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
           >
             <TrackArtwork
@@ -2160,7 +3056,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setOptionsTrack(currentTrack)}
+              onClick={() => openOptionsModal(currentTrack)}
               className="w-10 h-10 rounded-full flex items-center justify-center text-slate-300"
               aria-label="Track options"
             >
@@ -2186,7 +3082,7 @@ export default function App() {
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setNavSection(tab.id)}
+                onClick={() => navigateToSection(tab.id)}
                 className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
                   active ? 'text-pink-200' : 'text-slate-400'
                 }`}
@@ -2203,19 +3099,34 @@ export default function App() {
       <OpenInAppModal
         open={showOpenInApp}
         track={openInAppTrack}
-        onClose={() => setShowOpenInApp(false)}
+        onClose={() => closeOverlayCleanly(() => setShowOpenInApp(false))}
       />
 
       <TrackOptionsModal
         track={optionsTrack}
         isFavorite={optionsTrack ? favoriteIds.has(optionsTrack.id) : false}
         openInAppEnabled={remoteConfig.features.open_in_app_enabled}
-        onClose={() => setOptionsTrack(null)}
+        playlists={userPlaylists}
+        onClose={() => closeOverlayCleanly(() => setOptionsTrack(null))}
         onPlayTrack={(track) => playTrack(track)}
         onOpenInApp={(track) => openAppDialog(track)}
         onToggleFavorite={toggleFavorite}
         onCopyLink={(track) => void handleCopyTrackLink(track)}
+        onToggleTrackInPlaylist={handleToggleTrackInPlaylist}
+        onOpenCreatePlaylistWithTrack={(track) => openCreatePlaylistModal(track)}
         copiedTrackId={copiedTrackId}
+      />
+
+      <CreatePlaylistModal
+        open={showCreatePlaylist}
+        seedTrack={createPlaylistSeedTrack}
+        onClose={() =>
+          closeOverlayCleanly(() => {
+            setShowCreatePlaylist(false);
+            setCreatePlaylistSeedTrack(null);
+          })
+        }
+        onCreate={handleCreatePlaylist}
       />
 
       <FullPlayerModal
@@ -2232,7 +3143,7 @@ export default function App() {
         lyricsLoading={lyricsLoading}
         lyricsEnabled={remoteConfig.features.lyrics_enabled}
         openInAppEnabled={remoteConfig.features.open_in_app_enabled}
-        onClose={() => setShowFullPlayer(false)}
+        onClose={() => closeOverlayCleanly(() => setShowFullPlayer(false))}
         onTogglePlay={togglePlayPause}
         onNext={handleNext}
         onPrev={handlePrev}
@@ -2243,18 +3154,28 @@ export default function App() {
           setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
         }
         onToggleFavorite={toggleFavorite}
-        onOpenOptions={(track) => setOptionsTrack(track)}
+        onOpenOptions={(track) => openOptionsModal(track)}
         onOpenInApp={(track) => openAppDialog(track)}
       />
 
       <AccountDrawer
         open={showAccountDrawer}
+        subView={accountSubView}
         displayName={displayName}
         quality={audioQuality}
         isInstallable={isInstallable}
         isInstalled={isInstalled}
         isIOS={isIOS}
-        onClose={() => setShowAccountDrawer(false)}
+        googleUser={googleUser}
+        isSyncingDrive={isSyncingDrive}
+        lastSyncedAt={lastSyncedAt}
+        onChangeSubView={handleAccountSubViewChange}
+        onClose={() =>
+          closeOverlayCleanly(() => {
+            setAccountSubView('main');
+            setShowAccountDrawer(false);
+          })
+        }
         onSaveDisplayName={(name) => {
           setDisplayName(name);
           showToast('Display name updated');
@@ -2273,6 +3194,12 @@ export default function App() {
           localStorage.removeItem(STORAGE_KEYS.RECENT);
           showToast('Listening history and taste profile cleared');
         }}
+        onGoogleSignIn={handleGoogleSignIn}
+        onGoogleSignOut={handleGoogleSignOut}
+        onSyncToDrive={handleSyncToDrive}
+        onRestoreFromDrive={handleRestoreFromDrive}
+        onExportBackup={handleExportBackup}
+        onImportBackupFile={handleImportBackupFile}
       />
 
       {/* Toast Feedback */}

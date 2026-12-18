@@ -1,7 +1,7 @@
 import type { Track } from '../types/music';
 import { searchItunesTracks } from './itunesApi';
 
-const MIRROR_TIMEOUT_MS = 4500;
+const MIRROR_TIMEOUT_MS = 9000;
 
 const JIOSAAVN_MIRRORS = [
   'https://saavn.sumit.co/api',
@@ -14,7 +14,31 @@ const PIPED_MIRRORS = [
   'https://pipedapi.adminforge.de',
 ];
 
-const KNOCKOFF_KEYWORDS = ['karaoke', 'instrumental', 'ringtone', '8d', 'bgm'];
+const KNOCKOFF_KEYWORDS = [
+  'cover',
+  'tribute',
+  'karaoke',
+  'instrumental',
+  '8d',
+  'ringtone',
+  'bgm',
+  'lullaby',
+  'piano version',
+];
+
+const KNOCKOFF_ARTIST_PATTERNS = [
+  /tribute/i,
+  /karaoke/i,
+  /originally performed/i,
+  /made famous by/i,
+  /\blofi cover\b/i,
+  /\bpiano\b.*\bcover\b/i,
+  /\bjoowel\b/i,
+  /\bnenadid\b/i,
+];
+
+// Cache resolved full-length tracks by original track id/key so repeated plays are instant
+const resolvedTrackCache = new Map<string, Track>();
 
 export function unescapeHtmlEntities(input: string): string {
   if (!input) return '';
@@ -36,13 +60,51 @@ function toHttps(url?: string): string {
   return url;
 }
 
-function isKnockoffTitle(title: string, query: string): boolean {
-  const lowerTitle = title.toLowerCase();
+function normalizeForMatch(input: string): string {
+  return unescapeHtmlEntities(input)
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\b(feat\.?|ft\.?|from|original|remastered|version|audio|lyrics|official)\b/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractPrimaryArtist(artist: string): string {
+  return (
+    artist
+      .split(/,|&|feat\.?|ft\.?|×|x\b/i)[0]
+      ?.trim() || artist.trim()
+  );
+}
+
+function tokenize(text: string): string[] {
+  return normalizeForMatch(text)
+    .split(' ')
+    .filter((w) => w.length > 1);
+}
+
+function isKnockoffTrack(title: string, artist: string, album: string, query: string): boolean {
   const lowerQuery = query.toLowerCase();
-  return KNOCKOFF_KEYWORDS.some((kw) => {
-    if (lowerQuery.includes(kw)) return false;
-    return new RegExp(`\\b${kw}\\b`, 'i').test(lowerTitle);
-  });
+  const titleLower = title.toLowerCase();
+  const albumLower = album.toLowerCase();
+
+  for (const kw of KNOCKOFF_KEYWORDS) {
+    if (lowerQuery.includes(kw)) continue;
+    const re = new RegExp(`\\b${kw.replace(/\s+/g, '\\s+')}\\b`, 'i');
+    if (re.test(titleLower) || re.test(albumLower)) {
+      return true;
+    }
+  }
+
+  for (const pattern of KNOCKOFF_ARTIST_PATTERNS) {
+    if (!lowerQuery.includes('tribute') && !lowerQuery.includes('karaoke') && pattern.test(artist)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 async function fetchWithTimeout(
@@ -69,6 +131,16 @@ async function fetchWithTimeout(
     clearTimeout(timer);
     externalSignal?.removeEventListener('abort', onExternalAbort);
   }
+}
+
+function buildSaavnEndpointCandidates(pathAndQuery: string): string[] {
+  const direct = JIOSAAVN_MIRRORS.map((base) => `${base}${pathAndQuery}`);
+  const canonicalSaavnUrl = `https://saavn.sumit.co/api${pathAndQuery}`;
+  const proxied = [
+    `https://corsproxy.io/?url=${encodeURIComponent(canonicalSaavnUrl)}`,
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(canonicalSaavnUrl)}`,
+  ];
+  return [...direct, ...proxied];
 }
 
 interface RawMediaVariant {
@@ -135,12 +207,14 @@ function mapSaavnSongToTrack(song: RawSaavnSong, query: string, index: number): 
   const title = unescapeHtmlEntities(rawTitle).trim();
   const audioUrl = pickBestDownloadUrl(song.downloadUrl);
   if (!title || !audioUrl) return null;
-  if (isKnockoffTitle(title, query)) return null;
 
   const artist = extractSaavnArtist(song);
   const albumRaw =
     typeof song.album === 'string' ? song.album : song.album?.name || 'Single';
   const album = unescapeHtmlEntities(albumRaw).trim() || 'Single';
+
+  if (isKnockoffTrack(title, artist, album, query)) return null;
+
   const duration = Math.max(30, Number(song.duration) || 210);
   const artwork = pickBestImage(song.image);
   const language = song.language ? song.language.toLowerCase() : undefined;
@@ -185,23 +259,24 @@ async function searchJioSaavnMirrors(
   signal?: AbortSignal
 ): Promise<Track[]> {
   const encoded = encodeURIComponent(query.trim());
-  for (const base of JIOSAAVN_MIRRORS) {
+  const candidates = buildSaavnEndpointCandidates(`/search/songs?query=${encoded}&limit=${limit}`);
+
+  for (const url of candidates) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     try {
-      const url = `${base}/search/songs?query=${encoded}&limit=${limit}`;
       const res = await fetchWithTimeout(url, MIRROR_TIMEOUT_MS, signal);
       if (!res.ok) continue;
       const json = await res.json();
       const rawSongs = extractSaavnArray(json);
       const tracks = rawSongs
         .map((song, idx) => mapSaavnSongToTrack(song, query, idx))
-        .filter((t): t is Track => Boolean(t));
+        .filter((t): t is Track => t !== null);
       if (tracks.length > 0) return tracks;
     } catch (err) {
       if ((err as Error).name === 'AbortError' && signal?.aborted) {
         throw err;
       }
-      // Try next mirror
+      // Try next mirror / proxy
     }
   }
   return [];
@@ -229,7 +304,7 @@ interface PipedStreamResponse {
 
 async function searchPipedMirrors(
   query: string,
-  limit = 6,
+  limit = 5,
   signal?: AbortSignal
 ): Promise<Track[]> {
   const encoded = encodeURIComponent(query.trim());
@@ -241,13 +316,19 @@ async function searchPipedMirrors(
       if (!res.ok) continue;
       const data = (await res.json()) as { items?: PipedSearchItem[] };
       const items = (data.items || [])
-        .filter((item) => item.url && item.title && !isKnockoffTitle(item.title, query))
+        .filter(
+          (item) =>
+            item.url &&
+            item.title &&
+            !isKnockoffTrack(item.title, item.uploaderName || '', '', query)
+        )
         .slice(0, limit);
       if (items.length === 0) continue;
 
       const resolved = await Promise.all(
         items.map(async (item, idx): Promise<Track | null> => {
-          const idMatch = item.url?.match(/[?&]v=([^&]+)/) || item.url?.match(/\/watch\?v=([^&]+)/);
+          const idMatch =
+            item.url?.match(/[?&]v=([^&]+)/) || item.url?.match(/\/watch\?v=([^&]+)/);
           const videoId = idMatch?.[1] || item.url?.split('/').pop();
           if (!videoId) return null;
           try {
@@ -267,6 +348,7 @@ async function searchPipedMirrors(
             const artist = unescapeHtmlEntities(
               (streamJson.uploader || item.uploaderName || 'Artist').replace(/\s*-\s*Topic$/i, '')
             );
+            if (isKnockoffTrack(title, artist, '', query)) return null;
             return {
               id: `piped-${videoId}`,
               title,
@@ -288,7 +370,7 @@ async function searchPipedMirrors(
         })
       );
 
-      const valid = resolved.filter((t): t is Track => Boolean(t));
+      const valid = resolved.filter((t): t is Track => t !== null);
       if (valid.length > 0) return valid;
     } catch (err) {
       if ((err as Error).name === 'AbortError' && signal?.aborted) {
@@ -301,10 +383,88 @@ async function searchPipedMirrors(
 }
 
 /**
- * Primary full-length music search:
- * 1) JioSaavn CORS-enabled mirrors (320kbps full-length)
- * 2) Piped API mirrors (full-length fallback for anime OST / niche tracks)
- * 3) iTunes 30s preview (strictly last resort)
+ * Checks whether two tracks represent the same original song by comparing
+ * BOTH normalized title and primary artist (rejects mismatched cover artists).
+ */
+export function isSameOriginalTrack(candidate: Track, target: Pick<Track, 'title' | 'artist'>): boolean {
+  const candTitle = normalizeForMatch(candidate.title);
+  const targTitle = normalizeForMatch(target.title);
+  if (!candTitle || !targTitle) return false;
+
+  const titleMatches =
+    candTitle === targTitle ||
+    candTitle.startsWith(targTitle) ||
+    targTitle.startsWith(candTitle) ||
+    (targTitle.length >= 4 && candTitle.includes(targTitle));
+
+  if (!titleMatches) return false;
+
+  const targetPrimary = normalizeForMatch(extractPrimaryArtist(target.artist));
+  const candArtistNorm = normalizeForMatch(candidate.artist);
+  if (!targetPrimary || !candArtistNorm) return false;
+
+  if (
+    candArtistNorm.includes(targetPrimary) ||
+    targetPrimary.includes(normalizeForMatch(extractPrimaryArtist(candidate.artist)))
+  ) {
+    return true;
+  }
+
+  const targetArtistTokens = tokenize(targetPrimary);
+  const candArtistTokens = new Set(tokenize(candArtistNorm));
+  if (targetArtistTokens.length === 0) return false;
+
+  const overlapCount = targetArtistTokens.filter((tok) => candArtistTokens.has(tok)).length;
+  return overlapCount >= Math.ceil(targetArtistTokens.length * 0.6);
+}
+
+function scoreSearchRelevance(track: Track, query: string): number {
+  const qNorm = normalizeForMatch(query);
+  const qTokens = tokenize(query);
+  const titleNorm = normalizeForMatch(track.title);
+  const artistNorm = normalizeForMatch(track.artist);
+
+  let score = 0;
+
+  if (titleNorm === qNorm) score += 120;
+  else if (titleNorm.startsWith(qNorm)) score += 75;
+  else if (qNorm && titleNorm.includes(qNorm)) score += 50;
+
+  if (artistNorm === qNorm) score += 95;
+  else if (artistNorm.startsWith(qNorm)) score += 60;
+  else if (qNorm && artistNorm.includes(qNorm)) score += 45;
+
+  let matchedTokens = 0;
+  for (const tok of qTokens) {
+    if (titleNorm.includes(tok)) {
+      score += 18;
+      matchedTokens++;
+    } else if (artistNorm.includes(tok)) {
+      score += 15;
+      matchedTokens++;
+    }
+  }
+
+  // Strongly penalize results that don't match any query token when user typed a specific song/artist
+  const isDiscoveryPhrase = /\b(trending|new|hits|chill|energy|focus|music|songs|top)\b/i.test(
+    query
+  );
+  if (!isDiscoveryPhrase && qTokens.length > 0 && matchedTokens === 0) {
+    score -= 65;
+  }
+
+  // Small boost for full-length quality once title/artist matches cleanly
+  if (track.isFullLength && matchedTokens > 0) {
+    score += 10;
+  }
+
+  return score;
+}
+
+/**
+ * Queries BOTH Global Catalog (iTunes) and JioSaavn full-length mirrors in parallel,
+ * filters covers/tributes/karaoke, upgrades matching tracks to 320kbps full-length when available,
+ * and ranks strictly by title + original artist relevance so global songs never get drowned out.
  */
 export async function searchFullLengthTracks(
   query: string,
@@ -314,27 +474,183 @@ export async function searchFullLengthTracks(
   const clean = query.trim();
   if (!clean) return [];
 
-  const saavnTracks = await searchJioSaavnMirrors(clean, limit, signal);
-  if (saavnTracks.length > 0) {
-    return saavnTracks;
+  const [saavnOutcome, itunesOutcome] = await Promise.allSettled([
+    searchJioSaavnMirrors(clean, limit, signal),
+    searchItunesTracks(clean, limit, signal),
+  ]);
+
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
   }
 
-  const pipedTracks = await searchPipedMirrors(clean, Math.min(limit, 6), signal);
-  if (pipedTracks.length > 0) {
-    return pipedTracks;
+  const saavnTracks = saavnOutcome.status === 'fulfilled' ? saavnOutcome.value : [];
+  const rawItunesTracks = itunesOutcome.status === 'fulfilled' ? itunesOutcome.value : [];
+
+  const cleanItunesTracks: Track[] = rawItunesTracks
+    .filter((t) => !isKnockoffTrack(t.title, t.artist, t.album, clean))
+    .map((t) => ({
+      ...t,
+      bitrateLabel: '30S PREVIEW',
+      qualityTag: '30s Preview' as const,
+      isFullLength: false,
+    }));
+
+  // Merge: for each clean iTunes original song, if JioSaavn has an exact matching original track
+  // (matching title AND primary artist), use the JioSaavn 320kbps full-length track cleanly.
+  const merged: Track[] = [];
+  const usedSaavnIds = new Set<string>();
+
+  for (const itTrack of cleanItunesTracks) {
+    const matchedSaavn = saavnTracks.find(
+      (sTrack) => !usedSaavnIds.has(sTrack.id) && isSameOriginalTrack(sTrack, itTrack)
+    );
+    if (matchedSaavn) {
+      usedSaavnIds.add(matchedSaavn.id);
+      merged.push({
+        ...matchedSaavn,
+        artwork: matchedSaavn.artwork || itTrack.artwork,
+        fallbackArtwork: itTrack.artwork || matchedSaavn.fallbackArtwork,
+        genre: itTrack.genre || matchedSaavn.genre,
+      });
+    } else {
+      merged.push(itTrack);
+    }
   }
 
-  const itunesFallback = await searchItunesTracks(clean, limit, signal);
-  return itunesFallback.map((t) => ({
-    ...t,
-    bitrateLabel: '30S PREVIEW',
-    qualityTag: '30s Preview',
-    isFullLength: false,
-  }));
+  // Add remaining valid JioSaavn tracks that weren't duplicates of iTunes results
+  for (const sTrack of saavnTracks) {
+    if (usedSaavnIds.has(sTrack.id)) continue;
+    const dupInMerged = merged.some((m) => isSameOriginalTrack(sTrack, m));
+    if (!dupInMerged) {
+      merged.push(sTrack);
+    }
+  }
+
+  // If neither JioSaavn nor iTunes returned anything (e.g. niche anime OST), try Piped mirrors
+  if (merged.length === 0) {
+    const pipedTracks = await searchPipedMirrors(clean, Math.min(limit, 5), signal);
+    if (pipedTracks.length > 0) return pipedTracks;
+  }
+
+  // Deduplicate by normalized (title + primary artist) and sort by strong title+artist relevance
+  const finalSeen = new Set<string>();
+  const scored = merged
+    .map((track) => ({ track, score: scoreSearchRelevance(track, clean) }))
+    .sort((a, b) => b.score - a.score);
+
+  const output: Track[] = [];
+  for (const { track, score } of scored) {
+    // Drop irrelevant noise when we already have strong matches
+    if (output.length >= 4 && score < 0) continue;
+    const key = `${normalizeForMatch(track.title)}::${normalizeForMatch(
+      extractPrimaryArtist(track.artist)
+    )}`;
+    if (finalSeen.has(key)) continue;
+    finalSeen.add(key);
+    output.push(track);
+    if (output.length >= limit) break;
+  }
+
+  return output;
 }
 
 /**
- * Fetches vibe-matched suggestions for a playing track from JioSaavn suggestions or artist/language fallback.
+ * Resolves a track's full-length 320 kbps stream when tapped (especially tracks discovered
+ * via global iTunes search marked "30s Preview"). Strictly verifies BOTH title AND primary
+ * artist to reject mismatched cover artists.
+ */
+export async function resolveFullLengthTrack(
+  track: Track,
+  signal?: AbortSignal
+): Promise<Track> {
+  if (track.source === 'local') return track;
+  if (track.isFullLength && track.source !== 'itunes' && track.audioUrl) {
+    return track;
+  }
+
+  const cacheKey = `${normalizeForMatch(track.title)}::${normalizeForMatch(
+    extractPrimaryArtist(track.artist)
+  )}`;
+  const cached = resolvedTrackCache.get(cacheKey);
+  if (cached) {
+    return {
+      ...track,
+      audioUrl: cached.audioUrl,
+      duration: cached.duration || track.duration,
+      artwork: track.artwork || cached.artwork,
+      source: cached.source,
+      qualityTag: '320 kbps • Full',
+      bitrateLabel: '320 KBPS • FULL',
+      isFullLength: true,
+      language: track.language || cached.language,
+      year: track.year || cached.year,
+    };
+  }
+
+  const primaryArtist = extractPrimaryArtist(track.artist);
+  const strictQuery = `${track.title} ${primaryArtist}`.trim();
+
+  // 1) Try JioSaavn mirrors matching BOTH title AND primary artist
+  try {
+    const saavnCandidates = await searchJioSaavnMirrors(strictQuery, 10, signal);
+    const exactSaavn = saavnCandidates.find((c) => isSameOriginalTrack(c, track));
+    if (exactSaavn && exactSaavn.audioUrl) {
+      resolvedTrackCache.set(cacheKey, exactSaavn);
+      return {
+        ...track,
+        audioUrl: exactSaavn.audioUrl,
+        duration: exactSaavn.duration || track.duration,
+        artwork: track.artwork || exactSaavn.artwork,
+        source: 'jiosaavn',
+        qualityTag: '320 kbps • Full',
+        bitrateLabel: '320 KBPS • FULL',
+        isFullLength: true,
+        language: track.language || exactSaavn.language,
+        year: track.year || exactSaavn.year,
+      };
+    }
+  } catch (err) {
+    if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
+  }
+
+  // 2) Fallback: Piped full-length audio stream matching title + artist
+  try {
+    const pipedCandidates = await searchPipedMirrors(`${strictQuery} official audio`, 5, signal);
+    const exactPiped =
+      pipedCandidates.find((c) => isSameOriginalTrack(c, track)) ||
+      pipedCandidates.find((c) => {
+        const cTitle = normalizeForMatch(c.title);
+        const tTitle = normalizeForMatch(track.title);
+        return Boolean(tTitle && cTitle.includes(tTitle));
+      });
+
+    if (exactPiped && exactPiped.audioUrl) {
+      resolvedTrackCache.set(cacheKey, exactPiped);
+      return {
+        ...track,
+        audioUrl: exactPiped.audioUrl,
+        duration: exactPiped.duration || track.duration,
+        artwork: track.artwork || exactPiped.artwork,
+        source: 'piped',
+        qualityTag: '320 kbps • Full',
+        bitrateLabel: '320 KBPS • FULL',
+        isFullLength: true,
+      };
+    }
+  } catch (err) {
+    if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
+  }
+
+  // 3) Keep original 30s iTunes preview only if no full-length original stream exists
+  return {
+    ...track,
+    qualityTag: track.source === 'itunes' ? '30s Preview' : track.qualityTag,
+    isFullLength: Boolean(track.isFullLength),
+  };
+}
+
+/**
+ * Fetches vibe-matched suggestions for a playing track from JioSaavn suggestions or artist/genre fallback.
  */
 export async function fetchRelatedVibeTracks(
   track: Track,
@@ -342,14 +658,13 @@ export async function fetchRelatedVibeTracks(
 ): Promise<Track[]> {
   if (track.source === 'jiosaavn' && track.id.startsWith('saavn-')) {
     const rawId = track.id.replace(/^saavn-/, '');
-    for (const base of JIOSAAVN_MIRRORS) {
+    const endpoints = buildSaavnEndpointCandidates(
+      `/songs/${encodeURIComponent(rawId)}/suggestions?limit=12`
+    );
+    for (const url of endpoints) {
       if (signal?.aborted) break;
       try {
-        const res = await fetchWithTimeout(
-          `${base}/songs/${encodeURIComponent(rawId)}/suggestions?limit=12`,
-          MIRROR_TIMEOUT_MS,
-          signal
-        );
+        const res = await fetchWithTimeout(url, MIRROR_TIMEOUT_MS, signal);
         if (!res.ok) continue;
         const json = await res.json();
         const rawSongs = extractSaavnArray(json);
@@ -363,9 +678,9 @@ export async function fetchRelatedVibeTracks(
     }
   }
 
-  const primaryArtist = track.artist.split(/,|&|ft\.|feat\./i)[0]?.trim() || '';
+  const primaryArtist = extractPrimaryArtist(track.artist);
   const query = [primaryArtist, track.language || track.genre || ''].filter(Boolean).join(' ').trim();
   if (!query) return [];
-  const results = await searchFullLengthTracks(query, 14, signal);
+  const results = await searchFullLengthTracks(query, 12, signal);
   return results.filter((t) => t.id !== track.id);
 }

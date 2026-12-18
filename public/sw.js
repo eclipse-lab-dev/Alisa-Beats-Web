@@ -1,4 +1,4 @@
-const CACHE_NAME = 'alisa-beats-v2';
+const CACHE_NAME = 'alisa-beats-v3';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',

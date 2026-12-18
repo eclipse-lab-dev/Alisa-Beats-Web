@@ -35,6 +35,8 @@ jobs:
           fi
 
       - name: Build production bundle
+        env:
+          VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
         run: npm run build
 
       - name: Copy 404 fallback for SPA routing

@@ -3,8 +3,22 @@ import type { MixCollection, RecentPlayEntry, TasteProfile, Track } from '../typ
 
 const TASTE_STORAGE_KEY = 'alisa_beats_taste_profile_v1';
 
-export interface RegionSeedConfig {
-  regionLabel: string;
+export const NEUTRAL_EXPLORE_CHIPS = ['Trending', 'New Releases', 'Chill', 'Energy', 'Focus'] as const;
+
+const DISCOVERY_CHIP_QUERIES: Record<string, string> = {
+  trending: 'Top Hits 2025',
+  'new releases': 'New Music Releases 2025',
+  chill: 'Chill Acoustic Vibes',
+  energy: 'High Energy Hits',
+  focus: 'Focus Ambient Chill',
+};
+
+export function mapDiscoveryChipToQuery(chip: string): string {
+  const lower = chip.trim().toLowerCase();
+  return DISCOVERY_CHIP_QUERIES[lower] || chip;
+}
+
+export interface NeutralSeedConfig {
   featuredQueries: string[];
   chartQueries: string[];
   newReleaseQueries: string[];
@@ -29,6 +43,7 @@ export function createEmptyTasteProfile(): TasteProfile {
     playCount: 0,
     languages: {},
     artists: {},
+    genres: {},
     eras: {},
     moods: {},
     recentSearches: [],
@@ -46,6 +61,7 @@ export function loadTasteProfile(): TasteProfile {
       playCount: Number(parsed.playCount) || 0,
       languages: parsed.languages || {},
       artists: parsed.artists || {},
+      genres: parsed.genres || {},
       eras: parsed.eras || {},
       moods: parsed.moods || {},
       recentSearches: Array.isArray(parsed.recentSearches) ? parsed.recentSearches : [],
@@ -75,17 +91,21 @@ function deriveEra(year?: string): string | null {
 
 function deriveMood(track: Pick<Track, 'genre' | 'title' | 'language'>): string {
   const haystack = `${track.genre || ''} ${track.title}`.toLowerCase();
-  if (/anime|ost|suzume|yoasobi|radwimps|lisa|ado/.test(haystack)) return 'Anime & OST';
-  if (/lofi|chill|night|moon|sleep|acoustic|unplugged/.test(haystack)) return 'Late Night';
-  if (/love|romantic|ishq|dil|heart|mohabbat|pyar|mon/.test(haystack)) return 'Romantic';
-  if (/party|dance|club|beats|bass|hip hop|rap/.test(haystack)) return 'Upbeat';
-  return 'Melodic';
+  if (/anime|ost|soundtrack/.test(haystack)) return 'Soundtrack';
+  if (/lofi|chill|night|moon|sleep|acoustic|unplugged/.test(haystack)) return 'Chill';
+  if (/love|romantic|heart|soul/.test(haystack)) return 'Melodic';
+  if (/party|dance|club|beats|bass|hip hop|rap|electronic/.test(haystack)) return 'Energy';
+  return 'Focus';
 }
 
-function bumpWeight(map: Record<string, number>, key: string | undefined, amount: number): Record<string, number> {
+function bumpWeight(
+  map: Record<string, number>,
+  key: string | undefined,
+  amount: number
+): Record<string, number> {
   if (!key) return map;
   const clean = key.trim();
-  if (!clean) return map;
+  if (!clean || /^music$/i.test(clean) || /^local audio$/i.test(clean)) return map;
   return {
     ...map,
     [clean]: (map[clean] || 0) + amount,
@@ -103,8 +123,9 @@ export function recordPlayInTaste(profile: TasteProfile, track: Track): TastePro
   const next: TasteProfile = {
     ...profile,
     playCount: profile.playCount + 1,
-    languages: bumpWeight(profile.languages, track.language || track.genre, 2),
+    languages: bumpWeight(profile.languages, track.language, 2),
     artists: bumpWeight(profile.artists, primaryArtist, 3),
+    genres: bumpWeight(profile.genres, track.genre, 2),
     eras: era ? bumpWeight(profile.eras, era, 1) : profile.eras,
     moods: bumpWeight(profile.moods, mood, 2),
     updatedAt: Date.now(),
@@ -113,7 +134,11 @@ export function recordPlayInTaste(profile: TasteProfile, track: Track): TastePro
   return next;
 }
 
-export function recordLikeInTaste(profile: TasteProfile, track: Track, liked: boolean): TasteProfile {
+export function recordLikeInTaste(
+  profile: TasteProfile,
+  track: Track,
+  liked: boolean
+): TasteProfile {
   const primaryArtist = track.artist.split(/,|&|ft\.|feat\./i)[0]?.trim();
   const delta = liked ? 4 : -1;
   const likedSet = new Set(profile.likedIds);
@@ -122,9 +147,10 @@ export function recordLikeInTaste(profile: TasteProfile, track: Track, liked: bo
 
   const next: TasteProfile = {
     ...profile,
-    languages: liked ? bumpWeight(profile.languages, track.language || track.genre, delta) : profile.languages,
+    languages: liked ? bumpWeight(profile.languages, track.language, delta) : profile.languages,
     artists: liked ? bumpWeight(profile.artists, primaryArtist, delta) : profile.artists,
-    likedIds: Array.from(likedSet).slice(0, 100),
+    genres: liked ? bumpWeight(profile.genres, track.genre, delta) : profile.genres,
+    likedIds: Array.from(likedSet).slice(0, 120),
     updatedAt: Date.now(),
   };
   saveTasteProfile(next);
@@ -134,7 +160,10 @@ export function recordLikeInTaste(profile: TasteProfile, track: Track, liked: bo
 export function recordSearchInTaste(profile: TasteProfile, query: string): TasteProfile {
   const clean = query.trim();
   if (clean.length < 2) return profile;
-  const deduped = [clean, ...profile.recentSearches.filter((q) => q.toLowerCase() !== clean.toLowerCase())].slice(0, 10);
+  const deduped = [
+    clean,
+    ...profile.recentSearches.filter((q) => q.toLowerCase() !== clean.toLowerCase()),
+  ].slice(0, 10);
   const next: TasteProfile = {
     ...profile,
     recentSearches: deduped,
@@ -146,6 +175,7 @@ export function recordSearchInTaste(profile: TasteProfile, query: string): Taste
 
 function topKeys(map: Record<string, number>, count = 4): string[] {
   return Object.entries(map)
+    .filter(([, weight]) => weight > 0)
     .sort((a, b) => b[1] - a[1])
     .slice(0, count)
     .map(([key]) => key);
@@ -155,125 +185,120 @@ function pickRandom<T>(arr: T[]): T {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
-export function detectRegionSeeds(): RegionSeedConfig {
-  const tz =
-    typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone || '' : '';
-  const lang = typeof navigator !== 'undefined' ? (navigator.language || '').toLowerCase() : '';
-
-  const isIndia =
-    tz === 'Asia/Kolkata' ||
-    tz === 'Asia/Calcutta' ||
-    /^(hi|bn|ta|te|mr|pa|gu|kn|ml)/.test(lang) ||
-    lang.endsWith('-in');
-
-  const isJapan = tz === 'Asia/Tokyo' || lang.startsWith('ja');
-  const isKorea = tz === 'Asia/Seoul' || lang.startsWith('ko');
-
-  if (isIndia) {
-    return {
-      regionLabel: 'India · Trending',
-      featuredQueries: [
-        'Arijit Singh trending hindi',
-        'Pritam top hindi hits',
-        'Anuv Jain hindi indie',
-        'Arijit Singh bengali',
-        'Trending Hindi 2025',
-        'Atif Aslam romantic',
-        'The Weeknd hits',
-      ],
-      chartQueries: ['Trending Hindi 2025', 'Bollywood Top Hits', 'Bengali Modern Hits'],
-      newReleaseQueries: ['New Hindi Songs 2025', 'New Bengali Songs 2025'],
-      quickMixSeeds: [
-        { id: 'qm-1', title: 'Trending Hindi', subtitle: 'Fresh Bollywood Rotation', artwork: ARTWORK_ASSETS.midnight, query: 'Trending Hindi 2025' },
-        { id: 'qm-2', title: 'Bengali Twilight', subtitle: 'Anupam, Arijit & More', artwork: ARTWORK_ASSETS.velvet, query: 'Bengali Modern Hits' },
-        { id: 'qm-3', title: 'Arijit & Pritam', subtitle: 'Heartfelt Acoustics', artwork: ARTWORK_ASSETS.frost, query: 'Arijit Singh Pritam' },
-        { id: 'qm-4', title: 'Indie Monsoon', subtitle: 'Anuv Jain, Prateek Kuhad', artwork: ARTWORK_ASSETS.obsidian, query: 'Anuv Jain Indie' },
-        { id: 'qm-5', title: 'Global Midnight', subtitle: 'The Weeknd, Bruno Mars', artwork: ARTWORK_ASSETS.midnight, query: 'The Weeknd' },
-        { id: 'qm-6', title: 'Late Night Pop', subtitle: 'Sabrina, Billie Eilish', artwork: ARTWORK_ASSETS.frost, query: 'Billie Eilish' },
-      ],
-      topMixSeeds: [
-        { id: 'tm-1', title: 'Desi Melodies', subtitle: 'Arijit Singh, Shreya Ghoshal', artwork: ARTWORK_ASSETS.midnight, query: 'Arijit Singh' },
-        { id: 'tm-2', title: 'Bangla Breeze', subtitle: 'Bengali Acoustic & Rock', artwork: ARTWORK_ASSETS.velvet, query: 'Anupam Roy Bengali' },
-        { id: 'tm-3', title: 'Midnight Synth', subtitle: 'The Weeknd, Daft Punk', artwork: ARTWORK_ASSETS.obsidian, query: 'The Weeknd' },
-        { id: 'tm-4', title: 'Global Essentials', subtitle: 'ROSÉ, Bruno Mars, Dua Lipa', artwork: ARTWORK_ASSETS.frost, query: 'Bruno Mars' },
-      ],
-    };
-  }
-
-  if (isJapan) {
-    return {
-      regionLabel: 'Japan · Trending',
-      featuredQueries: ['YOASOBI', 'Fujii Kaze', 'Kenshi Yonezu', 'RADWIMPS', 'Ado'],
-      chartQueries: ['J-Pop Top Hits', 'YOASOBI'],
-      newReleaseQueries: ['Fujii Kaze', 'Vaundy'],
-      quickMixSeeds: [
-        { id: 'qm-1', title: 'Tokyo Midnight', subtitle: 'YOASOBI, imase, Ado', artwork: ARTWORK_ASSETS.midnight, query: 'YOASOBI' },
-        { id: 'qm-2', title: 'City Pop Drift', subtitle: 'Fujii Kaze, Vaundy', artwork: ARTWORK_ASSETS.velvet, query: 'Fujii Kaze' },
-        { id: 'qm-3', title: 'Anime Soundtracks', subtitle: 'RADWIMPS, LiSA', artwork: ARTWORK_ASSETS.frost, query: 'RADWIMPS' },
-        { id: 'qm-4', title: 'Sakura Acoustic', subtitle: 'Kenshi Yonezu, Aimyon', artwork: ARTWORK_ASSETS.obsidian, query: 'Kenshi Yonezu' },
-        { id: 'qm-5', title: 'Global Top Hits', subtitle: 'Bruno Mars, Billie Eilish', artwork: ARTWORK_ASSETS.midnight, query: 'Global Top Hits' },
-        { id: 'qm-6', title: 'Nocturne Synth', subtitle: 'The Weeknd, Daft Punk', artwork: ARTWORK_ASSETS.frost, query: 'The Weeknd' },
-      ],
-      topMixSeeds: [
-        { id: 'tm-1', title: 'YOASOBI & J-Pop', subtitle: 'YOASOBI, imase, Ado', artwork: ARTWORK_ASSETS.midnight, query: 'YOASOBI' },
-        { id: 'tm-2', title: 'Shinkai OST', subtitle: 'RADWIMPS, Toaka', artwork: ARTWORK_ASSETS.frost, query: 'RADWIMPS' },
-        { id: 'tm-3', title: 'Velvet R&B', subtitle: 'Fujii Kaze, Sirup', artwork: ARTWORK_ASSETS.velvet, query: 'Fujii Kaze' },
-        { id: 'tm-4', title: 'Global Pop', subtitle: 'ROSÉ, Sabrina Carpenter', artwork: ARTWORK_ASSETS.obsidian, query: 'Sabrina Carpenter' },
-      ],
-    };
-  }
-
-  if (isKorea) {
-    return {
-      regionLabel: 'Korea · Trending',
-      featuredQueries: ['NewJeans', 'IU', 'ROSÉ', 'Jungkook', 'Day6'],
-      chartQueries: ['K-Pop Top Hits', 'IU'],
-      newReleaseQueries: ['NewJeans', 'ROSÉ'],
-      quickMixSeeds: [
-        { id: 'qm-1', title: 'Seoul Nights', subtitle: 'NewJeans, IVE, aespa', artwork: ARTWORK_ASSETS.midnight, query: 'NewJeans' },
-        { id: 'qm-2', title: 'Velvet Vocals', subtitle: 'IU, Taeyeon, Crush', artwork: ARTWORK_ASSETS.velvet, query: 'IU' },
-        { id: 'qm-3', title: 'Global Pop', subtitle: 'ROSÉ, Bruno Mars', artwork: ARTWORK_ASSETS.frost, query: 'ROSÉ Bruno Mars' },
-        { id: 'qm-4', title: 'Midnight Indie', subtitle: 'Wave to Earth, Day6', artwork: ARTWORK_ASSETS.obsidian, query: 'wave to earth' },
-        { id: 'qm-5', title: 'Synth Horizon', subtitle: 'The Weeknd, Dua Lipa', artwork: ARTWORK_ASSETS.midnight, query: 'The Weeknd' },
-        { id: 'qm-6', title: 'Chill Acoustic', subtitle: 'Billie Eilish, Laufey', artwork: ARTWORK_ASSETS.frost, query: 'Laufey' },
-      ],
-      topMixSeeds: [
-        { id: 'tm-1', title: 'K-Pop Essentials', subtitle: 'NewJeans, aespa, ROSÉ', artwork: ARTWORK_ASSETS.midnight, query: 'NewJeans' },
-        { id: 'tm-2', title: 'K-Indie & R&B', subtitle: 'IU, Dean, Crush', artwork: ARTWORK_ASSETS.velvet, query: 'IU' },
-        { id: 'tm-3', title: 'Global Hits', subtitle: 'Bruno Mars, Billie Eilish', artwork: ARTWORK_ASSETS.frost, query: 'Billie Eilish' },
-        { id: 'tm-4', title: 'After Hours', subtitle: 'The Weeknd, Daft Punk', artwork: ARTWORK_ASSETS.obsidian, query: 'The Weeknd' },
-      ],
-    };
-  }
-
+/**
+ * Clean, neutral universal discovery seeds with zero hardcoded artists or regional bias.
+ */
+export function getNeutralDiscoverySeeds(): NeutralSeedConfig {
   return {
-    regionLabel: 'Global · Trending',
     featuredQueries: [
-      'The Weeknd',
-      'Billie Eilish',
-      'Sabrina Carpenter',
-      'Bruno Mars',
-      'Coldplay',
-      'Dua Lipa',
-      'Arctic Monkeys',
+      'Top Hits 2025',
+      'New Music Releases 2025',
+      'Chill Acoustic Vibes',
+      'High Energy Hits',
     ],
-    chartQueries: ['Global Top Hits 2025', 'Top Pop Hits'],
-    newReleaseQueries: ['New Pop Releases 2025', 'Billie Eilish'],
+    chartQueries: ['Top Global Hits 2025', 'Popular Hits'],
+    newReleaseQueries: ['New Music Releases 2025', 'Fresh Hits'],
     quickMixSeeds: [
-      { id: 'qm-1', title: 'Global Rotation', subtitle: 'Today’s Top Streams', artwork: ARTWORK_ASSETS.midnight, query: 'Global Top Hits' },
-      { id: 'qm-2', title: 'Midnight Synth', subtitle: 'The Weeknd, Daft Punk', artwork: ARTWORK_ASSETS.obsidian, query: 'The Weeknd' },
-      { id: 'qm-3', title: 'Velvet Horizon', subtitle: 'Billie Eilish, Lana Del Rey', artwork: ARTWORK_ASSETS.velvet, query: 'Billie Eilish' },
-      { id: 'qm-4', title: 'Crystal Pop', subtitle: 'Sabrina Carpenter, Dua Lipa', artwork: ARTWORK_ASSETS.frost, query: 'Sabrina Carpenter' },
-      { id: 'qm-5', title: 'Golden Soul', subtitle: 'Bruno Mars, Silk Sonic', artwork: ARTWORK_ASSETS.midnight, query: 'Bruno Mars' },
-      { id: 'qm-6', title: 'Sakura Anime', subtitle: 'YOASOBI, Fujii Kaze', artwork: ARTWORK_ASSETS.frost, query: 'YOASOBI' },
+      {
+        id: 'qm-1',
+        title: 'Trending Now',
+        subtitle: 'Popular streams today',
+        artwork: ARTWORK_ASSETS.midnight,
+        query: 'Top Hits 2025',
+      },
+      {
+        id: 'qm-2',
+        title: 'New Releases',
+        subtitle: 'Freshly dropped tracks',
+        artwork: ARTWORK_ASSETS.frost,
+        query: 'New Music Releases 2025',
+      },
+      {
+        id: 'qm-3',
+        title: 'Chill Horizon',
+        subtitle: 'Soft & mellow acoustics',
+        artwork: ARTWORK_ASSETS.velvet,
+        query: 'Chill Acoustic Vibes',
+      },
+      {
+        id: 'qm-4',
+        title: 'Pure Energy',
+        subtitle: 'Upbeat tempo rotation',
+        artwork: ARTWORK_ASSETS.obsidian,
+        query: 'High Energy Hits',
+      },
+      {
+        id: 'qm-5',
+        title: 'Deep Focus',
+        subtitle: 'Atmospheric soundscapes',
+        artwork: ARTWORK_ASSETS.midnight,
+        query: 'Focus Ambient Chill',
+      },
+      {
+        id: 'qm-6',
+        title: 'Night Drift',
+        subtitle: 'Late evening melodies',
+        artwork: ARTWORK_ASSETS.frost,
+        query: 'Late Night Melodic',
+      },
     ],
     topMixSeeds: [
-      { id: 'tm-1', title: 'Global Pop Mix', subtitle: 'Sabrina, Dua Lipa, Bruno Mars', artwork: ARTWORK_ASSETS.frost, query: 'Sabrina Carpenter' },
-      { id: 'tm-2', title: 'After Hours Synth', subtitle: 'The Weeknd, Daft Punk', artwork: ARTWORK_ASSETS.obsidian, query: 'The Weeknd' },
-      { id: 'tm-3', title: 'Glass Indie', subtitle: 'Billie Eilish, Arctic Monkeys', artwork: ARTWORK_ASSETS.velvet, query: 'Billie Eilish' },
-      { id: 'tm-4', title: 'Tokyo Drift', subtitle: 'YOASOBI, Fujii Kaze', artwork: ARTWORK_ASSETS.midnight, query: 'YOASOBI' },
+      {
+        id: 'tm-1',
+        title: 'Trending Mix',
+        subtitle: 'Universal chart favorites',
+        artwork: ARTWORK_ASSETS.midnight,
+        query: 'Top Hits 2025',
+      },
+      {
+        id: 'tm-2',
+        title: 'New Releases Mix',
+        subtitle: 'Latest arrivals',
+        artwork: ARTWORK_ASSETS.frost,
+        query: 'New Music Releases 2025',
+      },
+      {
+        id: 'tm-3',
+        title: 'Chill Mix',
+        subtitle: 'Unwind and breathe',
+        artwork: ARTWORK_ASSETS.velvet,
+        query: 'Chill Acoustic Vibes',
+      },
+      {
+        id: 'tm-4',
+        title: 'Focus & Energy',
+        subtitle: 'Flow state soundtracks',
+        artwork: ARTWORK_ASSETS.obsidian,
+        query: 'Focus Ambient Chill',
+      },
     ],
   };
+}
+
+/**
+ * Returns neutral discovery chips for brand-new users, and automatically prepends
+ * personalized artists, genres, and languages as the user plays and likes tracks.
+ */
+export function getPersonalizedExploreChips(profile: TasteProfile): string[] {
+  const topArtists = topKeys(profile.artists, 3);
+  const topGenres = topKeys(profile.genres, 2);
+  const topLangs = topKeys(profile.languages, 2).map(
+    (l) => `${l.charAt(0).toUpperCase() + l.slice(1)} Hits`
+  );
+
+  const personalized = [...topArtists, ...topGenres, ...topLangs];
+  const combined = [...personalized, ...NEUTRAL_EXPLORE_CHIPS];
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const chip of combined) {
+    const clean = chip.trim();
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(clean);
+  }
+  return unique.slice(0, 10);
 }
 
 export interface PersonalizedHomePlan {
@@ -290,17 +315,20 @@ export function buildDynamicHomePlan(
   recentPlays: RecentPlayEntry[],
   favorites: Track[]
 ): PersonalizedHomePlan {
-  const region = detectRegionSeeds();
+  const neutral = getNeutralDiscoverySeeds();
   const isReturning =
-    profile.playCount > 0 || recentPlays.length > 0 || favorites.length > 0 || profile.recentSearches.length > 0;
+    profile.playCount > 0 ||
+    recentPlays.length > 0 ||
+    favorites.length > 0 ||
+    profile.recentSearches.length > 0;
 
   if (!isReturning) {
     return {
       isReturningUser: false,
-      heroSeedQuery: pickRandom(region.featuredQueries),
-      chartQuery: pickRandom(region.chartQueries),
-      newReleaseQuery: pickRandom(region.newReleaseQueries),
-      quickMixes: region.quickMixSeeds.map((s) => ({
+      heroSeedQuery: pickRandom(neutral.featuredQueries),
+      chartQuery: pickRandom(neutral.chartQueries),
+      newReleaseQuery: pickRandom(neutral.newReleaseQueries),
+      quickMixes: neutral.quickMixSeeds.map((s) => ({
         id: s.id,
         title: s.title,
         subtitle: s.subtitle,
@@ -308,7 +336,7 @@ export function buildDynamicHomePlan(
         searchQuery: s.query,
         trackIds: [],
       })),
-      topMixes: region.topMixSeeds.map((s) => ({
+      topMixes: neutral.topMixSeeds.map((s) => ({
         id: s.id,
         title: s.title,
         subtitle: s.subtitle,
@@ -321,7 +349,9 @@ export function buildDynamicHomePlan(
 
   const favArtists = topKeys(profile.artists, 4);
   const favLangs = topKeys(profile.languages, 2);
+  const favGenres = topKeys(profile.genres, 2);
   const favMoods = topKeys(profile.moods, 2);
+
   const recentArtistPool = recentPlays
     .filter((r) => r.track.source !== 'local')
     .map((r) => r.track.artist.split(/,|&|ft\.|feat\./i)[0]?.trim())
@@ -335,16 +365,20 @@ export function buildDynamicHomePlan(
   const primarySeed =
     artistPool[0] ||
     profile.recentSearches[0] ||
-    (favLangs[0] ? `${favLangs[0]} hits` : pickRandom(region.featuredQueries));
+    (favGenres[0] ? `${favGenres[0]} music` : pickRandom(neutral.featuredQueries));
 
-  const secondarySeed = artistPool[1] || profile.recentSearches[1] || region.quickMixSeeds[1].query;
-  const thirdSeed = artistPool[2] || (favLangs[0] ? `${favLangs[0]} trending` : region.quickMixSeeds[2].query);
-  const fourthSeed = artistPool[3] || (favMoods[0] ? `${favMoods[0]} ${favLangs[0] || 'music'}` : region.quickMixSeeds[3].query);
+  const secondarySeed = artistPool[1] || profile.recentSearches[1] || neutral.quickMixSeeds[1].query;
+  const thirdSeed =
+    artistPool[2] ||
+    (favGenres[0] ? `${favGenres[0]} hits` : neutral.quickMixSeeds[2].query);
+  const fourthSeed =
+    artistPool[3] ||
+    (favMoods[0] ? `${favMoods[0]} ${favLangs[0] || 'music'}` : neutral.quickMixSeeds[3].query);
 
   const quickMixes: MixCollection[] = [
     {
       id: 'dyn-qm-1',
-      title: artistPool[0] ? `${artistPool[0]} Mix` : region.quickMixSeeds[0].title,
+      title: artistPool[0] ? `${artistPool[0]} Mix` : neutral.quickMixSeeds[0].title,
       subtitle: 'Based on your plays',
       artwork: favorites[0]?.artwork || recentPlays[0]?.track.artwork || ARTWORK_ASSETS.midnight,
       searchQuery: primarySeed,
@@ -352,42 +386,48 @@ export function buildDynamicHomePlan(
     },
     {
       id: 'dyn-qm-2',
-      title: artistPool[1] ? `${artistPool[1]} Radio` : region.quickMixSeeds[1].title,
-      subtitle: favLangs[0] ? `${favLangs[0].toUpperCase()} · Curated for you` : 'Tailored rotation',
+      title: artistPool[1] ? `${artistPool[1]} Radio` : neutral.quickMixSeeds[1].title,
+      subtitle: favLangs[0]
+        ? `${favLangs[0].toUpperCase()} · Tailored rotation`
+        : 'Tailored rotation',
       artwork: favorites[1]?.artwork || recentPlays[1]?.track.artwork || ARTWORK_ASSETS.frost,
       searchQuery: secondarySeed,
       trackIds: [],
     },
     {
       id: 'dyn-qm-3',
-      title: favMoods[0] ? `${favMoods[0]} Vibe` : region.quickMixSeeds[2].title,
-      subtitle: favLangs[0] ? `Matches your ${favLangs[0]} taste` : 'Mood matched',
+      title: favGenres[0] ? `${favGenres[0]} Flow` : neutral.quickMixSeeds[2].title,
+      subtitle: 'Learned from your library',
       artwork: ARTWORK_ASSETS.velvet,
       searchQuery: thirdSeed,
       trackIds: [],
     },
     {
       id: 'dyn-qm-4',
-      title: profile.recentSearches[0] ? `More like "${profile.recentSearches[0]}"` : region.quickMixSeeds[3].title,
-      subtitle: 'From your recent searches',
+      title: profile.recentSearches[0]
+        ? `More like "${profile.recentSearches[0]}"`
+        : neutral.quickMixSeeds[3].title,
+      subtitle: profile.recentSearches[0] ? 'From your recent searches' : neutral.quickMixSeeds[3].subtitle,
       artwork: ARTWORK_ASSETS.obsidian,
       searchQuery: profile.recentSearches[0] || fourthSeed,
       trackIds: [],
     },
     {
       id: 'dyn-qm-5',
-      title: favLangs[0] ? `Top ${favLangs[0].charAt(0).toUpperCase() + favLangs[0].slice(1)}` : region.quickMixSeeds[4].title,
-      subtitle: 'Trending in your language',
+      title: favLangs[0]
+        ? `Top ${favLangs[0].charAt(0).toUpperCase() + favLangs[0].slice(1)}`
+        : neutral.quickMixSeeds[4].title,
+      subtitle: favLangs[0] ? 'Trending in your language' : neutral.quickMixSeeds[4].subtitle,
       artwork: ARTWORK_ASSETS.midnight,
-      searchQuery: favLangs[0] ? `${favLangs[0]} trending hits` : region.quickMixSeeds[4].query,
+      searchQuery: favLangs[0] ? `${favLangs[0]} trending hits` : neutral.quickMixSeeds[4].query,
       trackIds: [],
     },
     {
       id: 'dyn-qm-6',
-      title: region.quickMixSeeds[5].title,
-      subtitle: 'Fresh discovery',
+      title: neutral.quickMixSeeds[5].title,
+      subtitle: neutral.quickMixSeeds[5].subtitle,
       artwork: ARTWORK_ASSETS.frost,
-      searchQuery: region.quickMixSeeds[5].query,
+      searchQuery: neutral.quickMixSeeds[5].query,
       trackIds: [],
     },
   ];
@@ -395,23 +435,32 @@ export function buildDynamicHomePlan(
   const topMixes: MixCollection[] = [
     {
       id: 'dyn-tm-1',
-      title: artistPool[0] ? `${artistPool[0]} & Friends` : region.topMixSeeds[0].title,
-      subtitle: [artistPool[0], artistPool[1]].filter(Boolean).join(', ') || region.topMixSeeds[0].subtitle,
+      title: artistPool[0] ? `${artistPool[0]} & Friends` : neutral.topMixSeeds[0].title,
+      subtitle:
+        [artistPool[0], artistPool[1]].filter(Boolean).join(', ') || neutral.topMixSeeds[0].subtitle,
       artwork: favorites[0]?.artwork || ARTWORK_ASSETS.midnight,
       searchQuery: primarySeed,
       trackIds: [],
     },
     {
       id: 'dyn-tm-2',
-      title: favLangs[0] ? `${favLangs[0].charAt(0).toUpperCase() + favLangs[0].slice(1)} Essentials` : region.topMixSeeds[1].title,
+      title: favLangs[0]
+        ? `${favLangs[0].charAt(0).toUpperCase() + favLangs[0].slice(1)} Essentials`
+        : favGenres[0]
+          ? `${favGenres[0]} Essentials`
+          : neutral.topMixSeeds[1].title,
       subtitle: 'Picked from your listening habits',
       artwork: ARTWORK_ASSETS.velvet,
-      searchQuery: favLangs[0] ? `${favLangs[0]} hits` : region.topMixSeeds[1].query,
+      searchQuery: favLangs[0]
+        ? `${favLangs[0]} hits`
+        : favGenres[0]
+          ? `${favGenres[0]} hits`
+          : neutral.topMixSeeds[1].query,
       trackIds: [],
     },
     {
       id: 'dyn-tm-3',
-      title: favMoods[0] ? `${favMoods[0]} Sessions` : region.topMixSeeds[2].title,
+      title: favMoods[0] ? `${favMoods[0]} Sessions` : neutral.topMixSeeds[2].title,
       subtitle: 'Seamless vibe match',
       artwork: ARTWORK_ASSETS.obsidian,
       searchQuery: fourthSeed,
@@ -420,9 +469,9 @@ export function buildDynamicHomePlan(
     {
       id: 'dyn-tm-4',
       title: 'Daily Discovery',
-      subtitle: region.regionLabel,
+      subtitle: 'Fresh picks across your taste',
       artwork: ARTWORK_ASSETS.frost,
-      searchQuery: pickRandom(region.featuredQueries),
+      searchQuery: pickRandom(neutral.featuredQueries),
       trackIds: [],
     },
   ];
@@ -430,8 +479,8 @@ export function buildDynamicHomePlan(
   return {
     isReturningUser: true,
     heroSeedQuery: artistPool.length > 0 ? pickRandom(artistPool) : primarySeed,
-    chartQuery: favLangs[0] ? `${favLangs[0]} top hits` : region.chartQueries[0],
-    newReleaseQuery: favLangs[0] ? `new ${favLangs[0]} songs` : region.newReleaseQueries[0],
+    chartQuery: favLangs[0] ? `${favLangs[0]} top hits` : neutral.chartQueries[0],
+    newReleaseQuery: favLangs[0] ? `new ${favLangs[0]} songs` : neutral.newReleaseQueries[0],
     quickMixes,
     topMixes,
   };

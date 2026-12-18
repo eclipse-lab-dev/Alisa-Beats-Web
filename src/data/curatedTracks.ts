@@ -267,9 +267,9 @@ export const TOP_MIXES: MixCollection[] = [
 
 export const SIDEBAR_PLAYLISTS = [
   { id: 'all', label: 'For You', query: '' },
-  { id: 'hindi', label: 'Trending Hindi', query: 'Trending Hindi 2025' },
-  { id: 'bengali', label: 'Bengali Twilight', query: 'Bengali Modern Hits' },
-  { id: 'midnight', label: 'Midnight Synth', query: 'The Weeknd' },
-  { id: 'global', label: 'Global Hits', query: 'Global Top Hits' },
-  { id: 'anime', label: 'Anime & OST', query: 'YOASOBI' },
+  { id: 'trending', label: 'Trending', query: 'Trending' },
+  { id: 'new-releases', label: 'New Releases', query: 'New Releases' },
+  { id: 'chill', label: 'Chill', query: 'Chill' },
+  { id: 'energy', label: 'Energy', query: 'Energy' },
+  { id: 'focus', label: 'Focus', query: 'Focus' },
 ];

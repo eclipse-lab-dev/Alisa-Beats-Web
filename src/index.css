@@ -95,6 +95,14 @@
   background: rgba(244, 180, 224, 0.36);
 }
 
+/* Hide browser native search cancel icon so only custom clear button appears */
+input[type='search']::-webkit-search-cancel-button,
+input[type='search']::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
 /* Custom Range Input for Audio Scrubber & Volume */
 input[type='range'].ab-range {
   -webkit-appearance: none;

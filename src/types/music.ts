@@ -32,6 +32,16 @@ export interface LyricLine {
 export interface RecentPlayEntry {
   track: Track;
   playedAt: number;
+  playCount?: number;
+}
+
+export interface UserPlaylist {
+  id: string;
+  name: string;
+  description?: string;
+  tracks: Track[];
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface MixCollection {
@@ -47,11 +57,31 @@ export interface TasteProfile {
   playCount: number;
   languages: Record<string, number>;
   artists: Record<string, number>;
+  genres: Record<string, number>;
   eras: Record<string, number>;
   moods: Record<string, number>;
   recentSearches: string[];
   likedIds: string[];
   updatedAt: number;
+}
+
+export interface GoogleUserProfile {
+  email: string;
+  name: string;
+  picture?: string;
+  accessToken: string;
+  expiresAt: number;
+}
+
+export interface LibraryBackupPayload {
+  version: 1;
+  exportedAt: number;
+  displayName: string;
+  quality: AudioQuality;
+  favorites: Track[];
+  playlists: UserPlaylist[];
+  recentPlays: RecentPlayEntry[];
+  tasteProfile: TasteProfile;
 }
 
 export interface RemoteAnnouncement {
@@ -78,3 +108,4 @@ export interface RemoteAppConfig {
 export type AudioQuality = '320kbps' | 'lossless' | 'balanced';
 export type RepeatMode = 'off' | 'all' | 'one';
 export type NavSection = 'overview' | 'explore' | 'library';
+export type LibraryTab = 'playlists' | 'liked' | 'history' | 'local';
