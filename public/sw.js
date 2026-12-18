@@ -1,4 +1,4 @@
-const CACHE_NAME = 'alisa-beats-v4';
+const CACHE_NAME = 'alisa-beats-v5';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -51,13 +51,15 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;
-      return fetch(request).then((response) => {
-        if (response && response.status === 200 && response.type === 'basic') {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
-        }
-        return response;
-      });
+      return fetch(request)
+        .then((response) => {
+          if (response && response.status === 200 && response.type === 'basic') {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+          }
+          return response;
+        })
+        .catch(() => Response.error());
     })
   );
 });
