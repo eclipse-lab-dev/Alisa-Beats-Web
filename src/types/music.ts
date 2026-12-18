@@ -1,6 +1,16 @@
 export type TrackSource = 'jiosaavn' | 'youtube' | 'piped' | 'itunes' | 'local' | 'curated';
 
-export type TrackQualityTag = '320 kbps • Full' | 'YouTube • Full' | '30s Preview' | 'Local Audio';
+export type TrackQualityTag =
+  | 'Full Stream'
+  | '320 kbps • Full'
+  | '160 kbps • Full'
+  | '96 kbps • Full'
+  | '48 kbps • Full'
+  | '12 kbps • Full'
+  | 'YouTube • Full'
+  | '30s Preview'
+  | 'Local Audio'
+  | 'Stream';
 
 export interface Track {
   id: string;
