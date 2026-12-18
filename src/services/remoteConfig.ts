@@ -4,6 +4,7 @@ const PRIMARY_CONFIG_URL =
   'https://api.github.com/repos/eclipse-lab-dev/Hikari-Deck/contents/remote-control/apps-config.json';
 const FALLBACK_CONFIG_URL =
   'https://raw.githubusercontent.com/eclipse-lab-dev/Hikari-Deck/main/remote-control/apps-config.json';
+const CONFIG_TIMEOUT_MS = 4500;
 
 export const DEFAULT_REMOTE_CONFIG: RemoteAppConfig = {
   maintenance: false,
@@ -57,37 +58,36 @@ function parseAlisaWebConfig(raw: unknown): RemoteAppConfig {
   };
 }
 
-export async function fetchRemoteAppConfig(): Promise<RemoteAppConfig> {
+async function fetchJsonWithFreshTimeout(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = CONFIG_TIMEOUT_MS
+): Promise<unknown | null> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 5000);
-
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const primaryRes = await fetch(PRIMARY_CONFIG_URL, {
-      headers: { Accept: 'application/vnd.github.raw+json' },
-      signal: controller.signal,
-    });
-    if (primaryRes.ok) {
-      const json = await primaryRes.json();
-      clearTimeout(timeout);
-      return parseAlisaWebConfig(json);
-    }
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.json();
   } catch {
-    // Fall through to raw fallback
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function fetchRemoteAppConfig(): Promise<RemoteAppConfig> {
+  const primaryJson = await fetchJsonWithFreshTimeout(PRIMARY_CONFIG_URL, {
+    headers: { Accept: 'application/vnd.github.raw+json' },
+  });
+  if (primaryJson) {
+    return parseAlisaWebConfig(primaryJson);
   }
 
-  try {
-    const fallbackRes = await fetch(FALLBACK_CONFIG_URL, {
-      signal: controller.signal,
-    });
-    if (fallbackRes.ok) {
-      const json = await fallbackRes.json();
-      clearTimeout(timeout);
-      return parseAlisaWebConfig(json);
-    }
-  } catch {
-    // Fail open silently
+  const fallbackJson = await fetchJsonWithFreshTimeout(FALLBACK_CONFIG_URL);
+  if (fallbackJson) {
+    return parseAlisaWebConfig(fallbackJson);
   }
 
-  clearTimeout(timeout);
   return DEFAULT_REMOTE_CONFIG;
 }

@@ -1,8 +1,44 @@
-import type { Track } from '../types/music';
+import type { Track, TrackQualityTag } from '../types/music';
 import { searchItunesTracks } from './itunesApi';
+import { isValidYouTubeVideoId } from './youtubePlayer';
 
-const MIRROR_TIMEOUT_MS = 9000;
-const YOUTUBE_SEARCH_TIMEOUT_MS = 6000;
+const MIRROR_TIMEOUT_MS = 8500;
+const YOUTUBE_SEARCH_TIMEOUT_MS = 5500;
+const MIRROR_COOLDOWN_MS = 3 * 60 * 1000;
+
+export class SearchNetworkError extends Error {
+  public readonly isRateLimited: boolean;
+
+  constructor(message: string, isRateLimited = false) {
+    super(message);
+    this.name = 'SearchNetworkError';
+    this.isRateLimited = isRateLimited;
+  }
+}
+
+const failedMirrorUntil = new Map<string, number>();
+const failedYouTubeVideoIds = new Set<string>();
+
+function isMirrorCoolingDown(mirrorKey: string): boolean {
+  const until = failedMirrorUntil.get(mirrorKey);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    failedMirrorUntil.delete(mirrorKey);
+    return false;
+  }
+  return true;
+}
+
+function markMirrorFailed(mirrorKey: string, cooldownMs = MIRROR_COOLDOWN_MS): void {
+  failedMirrorUntil.set(mirrorKey, Date.now() + cooldownMs);
+}
+
+function selectActiveMirrors(mirrors: string[]): string[] {
+  const healthy = mirrors.filter((m) => !isMirrorCoolingDown(m));
+  return healthy.length > 0 ? healthy : mirrors.slice(0, 1);
+}
+
+const UNAVAILABLE_YT_TITLE_RE = /^\s*(\[?(deleted|private)\s+video\]?|unavailable\s+video)\s*$/i;
 
 const JIOSAAVN_MIRRORS = [
   'https://saavn.sumit.co/api',
@@ -50,6 +86,23 @@ const KNOCKOFF_ARTIST_PATTERNS = [
 
 // Cache resolved full-length tracks by original track id/key so repeated plays are instant
 const resolvedTrackCache = new Map<string, Track>();
+
+export function isYouTubeVideoFailed(videoId?: string | null): boolean {
+  if (!videoId) return false;
+  return failedYouTubeVideoIds.has(videoId.trim());
+}
+
+export function markYouTubeVideoFailed(videoId?: string | null): void {
+  if (!videoId) return;
+  const clean = videoId.trim();
+  if (!clean) return;
+  failedYouTubeVideoIds.add(clean);
+  for (const [key, cached] of resolvedTrackCache.entries()) {
+    if (cached.videoId === clean) {
+      resolvedTrackCache.delete(key);
+    }
+  }
+}
 
 export function unescapeHtmlEntities(input: string): string {
   if (!input) return '';
@@ -194,15 +247,44 @@ interface RawSaavnSong {
   downloadUrl?: RawMediaVariant[];
 }
 
-function pickBestDownloadUrl(variants?: RawMediaVariant[]): string {
-  if (!Array.isArray(variants) || variants.length === 0) return '';
+function formatVerifiedSaavnQuality(rawQuality?: string): {
+  qualityTag: TrackQualityTag;
+  bitrateLabel: string;
+} {
+  const norm = (rawQuality || '').trim().toLowerCase();
+  const known: Record<string, { qualityTag: TrackQualityTag; bitrateLabel: string }> = {
+    '320kbps': { qualityTag: '320 kbps • Full', bitrateLabel: '320 KBPS • FULL' },
+    '160kbps': { qualityTag: '160 kbps • Full', bitrateLabel: '160 KBPS • FULL' },
+    '96kbps': { qualityTag: '96 kbps • Full', bitrateLabel: '96 KBPS • FULL' },
+    '48kbps': { qualityTag: '48 kbps • Full', bitrateLabel: '48 KBPS • FULL' },
+    '12kbps': { qualityTag: '12 kbps • Full', bitrateLabel: '12 KBPS • FULL' },
+  };
+  return known[norm] || { qualityTag: 'Full Stream', bitrateLabel: 'FULL STREAM' };
+}
+
+function pickBestDownloadVariant(variants?: RawMediaVariant[]): {
+  url: string;
+  qualityTag: TrackQualityTag;
+  bitrateLabel: string;
+} {
+  if (!Array.isArray(variants) || variants.length === 0) {
+    return { url: '', qualityTag: 'Full Stream', bitrateLabel: 'FULL STREAM' };
+  }
   const priority = ['320kbps', '160kbps', '96kbps', '48kbps', '12kbps'];
   for (const q of priority) {
     const match = variants.find((v) => v.quality?.toLowerCase() === q && (v.url || v.link));
-    if (match) return toHttps(match.url || match.link);
+    if (match) {
+      return {
+        url: toHttps(match.url || match.link),
+        ...formatVerifiedSaavnQuality(match.quality),
+      };
+    }
   }
   const last = variants[variants.length - 1];
-  return toHttps(last?.url || last?.link);
+  return {
+    url: toHttps(last?.url || last?.link),
+    ...formatVerifiedSaavnQuality(last?.quality),
+  };
 }
 
 function pickBestImage(image?: RawMediaVariant[] | string): string {
@@ -231,7 +313,8 @@ function extractSaavnArtist(song: RawSaavnSong): string {
 function mapSaavnSongToTrack(song: RawSaavnSong, query: string, index: number): Track | null {
   const rawTitle = song.name || song.title || '';
   const title = unescapeHtmlEntities(rawTitle).trim();
-  const audioUrl = pickBestDownloadUrl(song.downloadUrl);
+  const bestDownload = pickBestDownloadVariant(song.downloadUrl);
+  const audioUrl = bestDownload.url;
   if (!title || !audioUrl) return null;
 
   const artist = extractSaavnArtist(song);
@@ -241,7 +324,8 @@ function mapSaavnSongToTrack(song: RawSaavnSong, query: string, index: number): 
 
   if (isKnockoffTrack(title, artist, album, query)) return null;
 
-  const duration = Math.max(30, Number(song.duration) || 210);
+  const parsedDuration = Number(song.duration);
+  const duration = Number.isFinite(parsedDuration) && parsedDuration > 0 ? Math.round(parsedDuration) : 0;
   const artwork = pickBestImage(song.image);
   const language = song.language ? song.language.toLowerCase() : undefined;
   const year = song.year ? String(song.year) : undefined;
@@ -258,8 +342,8 @@ function mapSaavnSongToTrack(song: RawSaavnSong, query: string, index: number): 
     genre: language ? language.charAt(0).toUpperCase() + language.slice(1) : 'Music',
     language,
     year,
-    bitrateLabel: '320 KBPS • FULL',
-    qualityTag: '320 kbps • Full',
+    bitrateLabel: bestDownload.bitrateLabel,
+    qualityTag: bestDownload.qualityTag,
     isFullLength: true,
     isNew: Boolean(year && Number(year) >= 2024),
     chartRank: index + 1,
@@ -285,14 +369,33 @@ async function searchJioSaavnMirrors(
   signal?: AbortSignal
 ): Promise<Track[]> {
   const encoded = encodeURIComponent(query.trim());
-  const candidates = buildSaavnEndpointCandidates(`/search/songs?query=${encoded}&limit=${limit}`);
+  const allCandidates = buildSaavnEndpointCandidates(`/search/songs?query=${encoded}&limit=${limit}`);
+  const activeOrigins = selectActiveMirrors(
+    Array.from(new Set(allCandidates.map((u) => new URL(u).origin)))
+  );
+  const candidates = activeOrigins.flatMap((origin) =>
+    allCandidates.filter((u) => new URL(u).origin === origin)
+  );
+
+  let anySucceeded = false;
+  let rateLimited = false;
 
   for (const url of candidates) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const origin = new URL(url).origin;
     try {
       const res = await fetchWithTimeout(url, MIRROR_TIMEOUT_MS, signal);
-      if (!res.ok) continue;
+      if (res.status === 429) {
+        rateLimited = true;
+        markMirrorFailed(origin);
+        continue;
+      }
+      if (!res.ok) {
+        if (res.status >= 500 || res.status === 404) markMirrorFailed(origin);
+        continue;
+      }
       const json = await res.json();
+      anySucceeded = true;
       const rawSongs = extractSaavnArray(json);
       const tracks = rawSongs
         .map((song, idx) => mapSaavnSongToTrack(song, query, idx))
@@ -302,8 +405,15 @@ async function searchJioSaavnMirrors(
       if ((err as Error).name === 'AbortError' && signal?.aborted) {
         throw err;
       }
-      // Try next mirror / proxy
+      markMirrorFailed(origin);
     }
+  }
+
+  if (!anySucceeded) {
+    throw new SearchNetworkError(
+      rateLimited ? 'Music search rate limit reached.' : 'JioSaavn mirrors unreachable.',
+      rateLimited
+    );
   }
   return [];
 }
@@ -359,7 +469,9 @@ function buildYouTubeTrack(params: {
   index: number;
 }): Track | null {
   const { videoId, rawTitle, rawAuthor, durationSeconds, artwork, query, index } = params;
-  if (!videoId || !rawTitle) return null;
+  const cleanVideoId = typeof videoId === 'string' ? videoId.trim() : '';
+  if (!isValidYouTubeVideoId(cleanVideoId) || isYouTubeVideoFailed(cleanVideoId)) return null;
+  if (!rawTitle || UNAVAILABLE_YT_TITLE_RE.test(rawTitle)) return null;
   if (durationSeconds > 0 && (durationSeconds < 45 || durationSeconds > 900)) {
     // Reject Shorts / tiny clips and multi-hour compilations unless specifically queried
     if (!/\b(mix|hour|playlist|full album)\b/i.test(query)) return null;
@@ -368,16 +480,16 @@ function buildYouTubeTrack(params: {
   const { title, artist } = cleanYouTubeTitleAndArtist(rawTitle, rawAuthor);
   if (!title || isKnockoffTrack(title, artist, '', query)) return null;
 
-  const hqThumb = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  const hqThumb = `https://i.ytimg.com/vi/${cleanVideoId}/hqdefault.jpg`;
   const bestArtwork = toHttps(artwork) || hqThumb;
 
   return {
-    id: `yt-${videoId}`,
-    videoId,
+    id: `yt-${cleanVideoId}`,
+    videoId: cleanVideoId,
     title,
     artist,
     album: 'YouTube Music',
-    duration: durationSeconds > 0 ? Math.round(durationSeconds) : 210,
+    duration: Number.isFinite(durationSeconds) && durationSeconds > 0 ? Math.round(durationSeconds) : 0,
     artwork: bestArtwork,
     fallbackArtwork: hqThumb,
     audioUrl: '',
@@ -387,7 +499,7 @@ function buildYouTubeTrack(params: {
     qualityTag: 'YouTube • Full',
     isFullLength: true,
     chartRank: index + 1,
-    externalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    externalUrl: `https://www.youtube.com/watch?v=${cleanVideoId}`,
   };
 }
 
@@ -395,16 +507,28 @@ async function searchInvidiousMirrors(
   query: string,
   limit: number,
   signal?: AbortSignal
-): Promise<Track[]> {
+): Promise<{ tracks: Track[]; succeeded: boolean; rateLimited: boolean }> {
   const encoded = encodeURIComponent(query);
-  for (const mirror of INVIDIOUS_MIRRORS) {
+  let succeeded = false;
+  let rateLimited = false;
+
+  for (const mirror of selectActiveMirrors(INVIDIOUS_MIRRORS)) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     try {
       const url = `${mirror}/api/v1/search?q=${encoded}&type=video`;
       const res = await fetchWithTimeout(url, YOUTUBE_SEARCH_TIMEOUT_MS, signal);
-      if (!res.ok) continue;
+      if (res.status === 429) {
+        rateLimited = true;
+        markMirrorFailed(mirror);
+        continue;
+      }
+      if (!res.ok) {
+        markMirrorFailed(mirror);
+        continue;
+      }
       const items = (await res.json()) as InvidiousSearchItem[];
       if (!Array.isArray(items)) continue;
+      succeeded = true;
 
       const tracks: Track[] = [];
       for (let i = 0; i < items.length && tracks.length < limit; i++) {
@@ -424,28 +548,45 @@ async function searchInvidiousMirrors(
         });
         if (mapped) tracks.push(mapped);
       }
-      if (tracks.length > 0) return tracks;
+      if (tracks.length > 0) return { tracks, succeeded: true, rateLimited };
     } catch (err) {
       if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
+      markMirrorFailed(mirror);
     }
   }
-  return [];
+  return { tracks: [], succeeded, rateLimited };
 }
 
 async function searchPipedYouTubeIds(
   query: string,
   limit: number,
   signal?: AbortSignal
-): Promise<Track[]> {
+): Promise<{ tracks: Track[]; succeeded: boolean; rateLimited: boolean }> {
   const encoded = encodeURIComponent(query);
-  for (const mirror of PIPED_MIRRORS) {
+  let succeeded = false;
+  let rateLimited = false;
+
+  for (const mirror of selectActiveMirrors(PIPED_MIRRORS)) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    let mirrorBroken = false;
     for (const filter of ['music_songs', 'videos']) {
+      if (mirrorBroken) break;
       try {
         const url = `${mirror}/search?q=${encoded}&filter=${filter}`;
         const res = await fetchWithTimeout(url, YOUTUBE_SEARCH_TIMEOUT_MS, signal);
-        if (!res.ok) continue;
+        if (res.status === 429) {
+          rateLimited = true;
+          markMirrorFailed(mirror);
+          mirrorBroken = true;
+          continue;
+        }
+        if (!res.ok) {
+          markMirrorFailed(mirror);
+          mirrorBroken = true;
+          continue;
+        }
         const data = (await res.json()) as { items?: PipedSearchItem[] };
+        succeeded = true;
         const items = data.items || [];
         const tracks: Track[] = [];
         for (let i = 0; i < items.length && tracks.length < limit; i++) {
@@ -455,7 +596,7 @@ async function searchPipedYouTubeIds(
             item.url.match(/[?&]v=([a-zA-Z0-9_-]{11})/) ||
             item.url.match(/\/([a-zA-Z0-9_-]{11})$/);
           const videoId = idMatch?.[1];
-          if (!videoId) continue;
+          if (!isValidYouTubeVideoId(videoId)) continue;
           const mapped = buildYouTubeTrack({
             videoId,
             rawTitle: item.title,
@@ -467,13 +608,15 @@ async function searchPipedYouTubeIds(
           });
           if (mapped) tracks.push(mapped);
         }
-        if (tracks.length > 0) return tracks;
+        if (tracks.length > 0) return { tracks, succeeded: true, rateLimited };
       } catch (err) {
         if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
+        markMirrorFailed(mirror);
+        mirrorBroken = true;
       }
     }
   }
-  return [];
+  return { tracks: [], succeeded, rateLimited };
 }
 
 function parseDurationTextToSeconds(text?: string): number {
@@ -572,21 +715,39 @@ async function searchYouTubeHtmlFallback(
   query: string,
   limit: number,
   signal?: AbortSignal
-): Promise<Track[]> {
+): Promise<{ tracks: Track[]; succeeded: boolean; rateLimited: boolean }> {
   const searchSuffix = /\b(audio|song|op|ed|ost|official)\b/i.test(query) ? '' : ' audio';
   const targetUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
     `${query}${searchSuffix}`
   )}`;
-  const proxyUrls = [
+  const allProxyUrls = [
     `https://corsproxy.io/?url=${encodeURIComponent(targetUrl)}`,
     `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`,
   ];
+  const activeOrigins = selectActiveMirrors(
+    Array.from(new Set(allProxyUrls.map((u) => new URL(u).origin)))
+  );
+  const proxyUrls = activeOrigins.flatMap((origin) =>
+    allProxyUrls.filter((u) => new URL(u).origin === origin)
+  );
+
+  let succeeded = false;
+  let rateLimited = false;
 
   for (const proxyUrl of proxyUrls) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const origin = new URL(proxyUrl).origin;
     try {
       const res = await fetchWithTimeout(proxyUrl, YOUTUBE_SEARCH_TIMEOUT_MS, signal);
-      if (!res.ok) continue;
+      if (res.status === 429) {
+        rateLimited = true;
+        markMirrorFailed(origin);
+        continue;
+      }
+      if (!res.ok) {
+        markMirrorFailed(origin);
+        continue;
+      }
       const html = await res.text();
       if (!html) continue;
 
@@ -596,6 +757,7 @@ async function searchYouTubeHtmlFallback(
         extractBalancedJsonObject(html, /ytInitialData\s*=\s*/);
 
       if (!parsed) continue;
+      succeeded = true;
       const renderers: RawYtVideoRenderer[] = [];
       collectVideoRenderers(parsed, renderers, limit + 10);
 
@@ -604,7 +766,7 @@ async function searchYouTubeHtmlFallback(
       for (let i = 0; i < renderers.length && tracks.length < limit; i++) {
         const vr = renderers[i];
         const videoId = vr.videoId;
-        if (!videoId || seenIds.has(videoId)) continue;
+        if (!isValidYouTubeVideoId(videoId) || seenIds.has(videoId)) continue;
         seenIds.add(videoId);
 
         const rawTitle =
@@ -634,12 +796,13 @@ async function searchYouTubeHtmlFallback(
         });
         if (mapped) tracks.push(mapped);
       }
-      if (tracks.length > 0) return tracks;
+      if (tracks.length > 0) return { tracks, succeeded: true, rateLimited };
     } catch (err) {
       if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
+      markMirrorFailed(origin);
     }
   }
-  return [];
+  return { tracks: [], succeeded, rateLimited };
 }
 
 async function searchYouTubeMultiSource(
@@ -655,13 +818,19 @@ async function searchYouTubeMultiSource(
 
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  const invTracks = invRes.status === 'fulfilled' ? invRes.value : [];
-  const pipedTracks = pipedRes.status === 'fulfilled' ? pipedRes.value : [];
+  const invData =
+    invRes.status === 'fulfilled'
+      ? invRes.value
+      : { tracks: [], succeeded: false, rateLimited: false };
+  const pipedData =
+    pipedRes.status === 'fulfilled'
+      ? pipedRes.value
+      : { tracks: [], succeeded: false, rateLimited: false };
 
   const combined: Track[] = [];
   const seenVideoIds = new Set<string>();
-  for (const t of [...invTracks, ...pipedTracks]) {
-    if (t.videoId && !seenVideoIds.has(t.videoId)) {
+  for (const t of [...invData.tracks, ...pipedData.tracks]) {
+    if (isValidYouTubeVideoId(t.videoId) && !isYouTubeVideoFailed(t.videoId) && !seenVideoIds.has(t.videoId)) {
       seenVideoIds.add(t.videoId);
       combined.push(t);
     }
@@ -672,7 +841,22 @@ async function searchYouTubeMultiSource(
   }
 
   // Fallback: CORS-proxied YouTube HTML ytInitialData parser
-  return searchYouTubeHtmlFallback(query, limit, signal);
+  const htmlData = await searchYouTubeHtmlFallback(query, limit, signal);
+  if (htmlData.tracks.length > 0) {
+    return htmlData.tracks;
+  }
+
+  if (!invData.succeeded && !pipedData.succeeded && !htmlData.succeeded) {
+    const rateLimited = invData.rateLimited || pipedData.rateLimited || htmlData.rateLimited;
+    throw new SearchNetworkError(
+      rateLimited
+        ? 'YouTube search quota or rate limit reached.'
+        : 'YouTube search providers are currently unreachable.',
+      rateLimited
+    );
+  }
+
+  return [];
 }
 
 /**
@@ -831,6 +1015,26 @@ export async function searchFullLengthTracks(
     throw new DOMException('Aborted', 'AbortError');
   }
 
+  const allFailed =
+    saavnOutcome.status === 'rejected' &&
+    youtubeOutcome.status === 'rejected' &&
+    itunesOutcome.status === 'rejected';
+
+  if (allFailed) {
+    const rateLimited = [saavnOutcome, youtubeOutcome, itunesOutcome].some(
+      (outcome) =>
+        outcome.status === 'rejected' &&
+        outcome.reason instanceof SearchNetworkError &&
+        outcome.reason.isRateLimited
+    );
+    throw new SearchNetworkError(
+      rateLimited
+        ? 'Search is temporarily rate-limited. Please try again in a moment.'
+        : 'Unable to reach music search servers. Check your connection and try again.',
+      rateLimited
+    );
+  }
+
   const saavnTracks = saavnOutcome.status === 'fulfilled' ? saavnOutcome.value : [];
   const youtubeTracks = youtubeOutcome.status === 'fulfilled' ? youtubeOutcome.value : [];
   const rawItunesTracks = itunesOutcome.status === 'fulfilled' ? itunesOutcome.value : [];
@@ -883,14 +1087,14 @@ export async function searchFullLengthTracks(
   );
   const totalUnique = fullScored[0]?.metrics.totalUniqueTokens ?? uniqueTokens(tokenize(clean)).length;
 
-  // Hard filter on full-length candidates for specific multi-word queries
+  // Hard filter on full-length candidates so unrelated tracks never leak on zero-match queries
   const filteredFull = fullScored.filter(({ metrics }) => {
     if (discovery) return true;
     if (totalUnique >= 2 && maxFullMatched >= 2) {
       const minRequired = totalUnique >= 3 ? Math.ceil(totalUnique * 0.6) : 2;
       return metrics.matchedUniqueTokens >= minRequired;
     }
-    if (totalUnique >= 1 && maxFullMatched >= 1) {
+    if (totalUnique >= 1) {
       return metrics.matchedUniqueTokens >= 1;
     }
     return true;
@@ -906,6 +1110,9 @@ export async function searchFullLengthTracks(
           if (discovery) return true;
           if (metrics.totalUniqueTokens >= 2) {
             return metrics.matchedUniqueTokens >= Math.min(2, metrics.totalUniqueTokens);
+          }
+          if (metrics.totalUniqueTokens >= 1) {
+            return metrics.matchedUniqueTokens >= 1;
           }
           return true;
         });
@@ -939,7 +1146,7 @@ export async function resolveFullLengthTrack(
   signal?: AbortSignal
 ): Promise<Track> {
   if (track.source === 'local') return track;
-  if (track.source === 'youtube' && track.videoId) {
+  if (track.source === 'youtube' && isValidYouTubeVideoId(track.videoId) && !isYouTubeVideoFailed(track.videoId)) {
     return {
       ...track,
       qualityTag: 'YouTube • Full',
@@ -955,7 +1162,7 @@ export async function resolveFullLengthTrack(
     extractPrimaryArtist(track.artist)
   )}`;
   const cached = resolvedTrackCache.get(cacheKey);
-  if (cached) {
+  if (cached && (cached.source !== 'youtube' || (isValidYouTubeVideoId(cached.videoId) && !isYouTubeVideoFailed(cached.videoId)))) {
     return {
       ...track,
       videoId: cached.videoId,
@@ -963,8 +1170,8 @@ export async function resolveFullLengthTrack(
       duration: cached.duration || track.duration,
       artwork: track.artwork || cached.artwork,
       source: cached.source,
-      qualityTag: cached.source === 'youtube' ? 'YouTube • Full' : '320 kbps • Full',
-      bitrateLabel: cached.source === 'youtube' ? 'YOUTUBE • FULL' : '320 KBPS • FULL',
+      qualityTag: cached.source === 'youtube' ? 'YouTube • Full' : cached.qualityTag || 'Full Stream',
+      bitrateLabel: cached.source === 'youtube' ? 'YOUTUBE • FULL' : cached.bitrateLabel || 'FULL STREAM',
       isFullLength: true,
       language: track.language || cached.language,
       year: track.year || cached.year,
@@ -986,8 +1193,8 @@ export async function resolveFullLengthTrack(
         duration: exactSaavn.duration || track.duration,
         artwork: track.artwork || exactSaavn.artwork,
         source: 'jiosaavn',
-        qualityTag: '320 kbps • Full',
-        bitrateLabel: '320 KBPS • FULL',
+        qualityTag: exactSaavn.qualityTag || 'Full Stream',
+        bitrateLabel: exactSaavn.bitrateLabel || 'FULL STREAM',
         isFullLength: true,
         language: track.language || exactSaavn.language,
         year: track.year || exactSaavn.year,
@@ -997,15 +1204,16 @@ export async function resolveFullLengthTrack(
     if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
   }
 
-  // 2) Fallback: YouTube full-length track matching title + artist
+  // 2) Fallback: YouTube full-length track strictly matching BOTH title and primary artist
+  // (never pair an unrelated YouTube video with another song's artwork/metadata)
   try {
     const ytCandidates = await searchYouTubeMultiSource(`${strictQuery} official audio`, 6, signal);
-    const exactYt =
-      ytCandidates.find((c) => isSameOriginalTrack(c, track)) ||
-      ytCandidates.find((c) => {
-        const rel = evaluateTrackRelevance(c, strictQuery);
-        return rel.overlapRatio >= 0.6;
-      });
+    const exactYt = ytCandidates.find(
+      (c) =>
+        isValidYouTubeVideoId(c.videoId) &&
+        !isYouTubeVideoFailed(c.videoId) &&
+        isSameOriginalTrack(c, track)
+    );
 
     if (exactYt && exactYt.videoId) {
       resolvedTrackCache.set(cacheKey, exactYt);
@@ -1069,6 +1277,15 @@ export async function fetchRelatedVibeTracks(
       ? `${primaryArtist} ${track.language || ''}`.trim()
       : normalizeForMatch(track.title).split(' ').slice(0, 3).join(' ');
   if (!query) return [];
-  const results = await searchFullLengthTracks(query, 12, signal);
-  return results.filter((t) => t.id !== track.id);
+  try {
+    const results = await searchFullLengthTracks(query, 12, signal);
+    return results.filter(
+      (t) =>
+        t.id !== track.id &&
+        (t.source !== 'youtube' || (isValidYouTubeVideoId(t.videoId) && !isYouTubeVideoFailed(t.videoId)))
+    );
+  } catch (err) {
+    if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
+    return [];
+  }
 }

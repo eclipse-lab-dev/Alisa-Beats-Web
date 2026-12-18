@@ -1,7 +1,16 @@
-import type { GoogleUserProfile, LibraryBackupPayload } from '../types/music';
+import type {
+  AudioQuality,
+  GoogleUserProfile,
+  LibraryBackupPayload,
+  RecentPlayEntry,
+  Track,
+  UserPlaylist,
+} from '../types/music';
 
 const SYNC_FILENAME = 'alisa_beats_sync.json';
 const GSI_SCRIPT_SRC = 'https://accounts.google.com/gsi/client';
+const DRIVE_TIMEOUT_MS = 10000;
+const TOKEN_EXPIRY_SKEW_MS = 60_000;
 const DRIVE_SCOPES = [
   'https://www.googleapis.com/auth/drive.appdata',
   'https://www.googleapis.com/auth/userinfo.profile',
@@ -44,6 +53,114 @@ export function getGoogleClientId(): string {
 
 export function isGoogleSignInConfigured(): boolean {
   return getGoogleClientId().length > 0;
+}
+
+export function isGoogleTokenExpired(
+  user?: Pick<GoogleUserProfile, 'expiresAt'> | null,
+  skewMs = TOKEN_EXPIRY_SKEW_MS
+): boolean {
+  if (!user || typeof user.expiresAt !== 'number' || !Number.isFinite(user.expiresAt)) {
+    return true;
+  }
+  return Date.now() + skewMs >= user.expiresAt;
+}
+
+function isValidPersistedTrack(item: unknown): item is Track {
+  if (!item || typeof item !== 'object') return false;
+  const t = item as Partial<Track>;
+  if (typeof t.id !== 'string' || !t.id.trim()) return false;
+  if (typeof t.title !== 'string' || !t.title.trim()) return false;
+  if (typeof t.artist !== 'string' || !t.artist.trim()) return false;
+  if (t.source === 'local') return false;
+  if (typeof t.audioUrl === 'string' && t.audioUrl.startsWith('blob:')) return false;
+  return true;
+}
+
+const VALID_QUALITIES = new Set<AudioQuality>(['320kbps', 'lossless', 'balanced']);
+
+/**
+ * Validates and sanitizes an imported or cloud-restored library backup payload.
+ * Strips ephemeral local/blob tracks and rejects malformed payloads.
+ */
+export function sanitizeBackupPayload(raw: unknown): LibraryBackupPayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<LibraryBackupPayload>;
+  if (!Array.isArray(obj.favorites) && !Array.isArray(obj.playlists)) {
+    return null;
+  }
+
+  const safeFavorites: Track[] = Array.isArray(obj.favorites)
+    ? obj.favorites.filter(isValidPersistedTrack)
+    : [];
+
+  const safePlaylists: UserPlaylist[] = Array.isArray(obj.playlists)
+    ? obj.playlists
+        .filter(
+          (pl): pl is UserPlaylist =>
+            Boolean(pl) &&
+            typeof pl === 'object' &&
+            typeof pl.id === 'string' &&
+            Boolean(pl.id.trim()) &&
+            typeof pl.name === 'string' &&
+            Boolean(pl.name.trim()) &&
+            Array.isArray(pl.tracks)
+        )
+        .map((pl) => ({
+          id: pl.id.trim(),
+          name: pl.name.trim(),
+          description: typeof pl.description === 'string' ? pl.description.trim() || undefined : undefined,
+          tracks: pl.tracks.filter(isValidPersistedTrack),
+          createdAt: typeof pl.createdAt === 'number' && Number.isFinite(pl.createdAt) ? pl.createdAt : Date.now(),
+          updatedAt: typeof pl.updatedAt === 'number' && Number.isFinite(pl.updatedAt) ? pl.updatedAt : Date.now(),
+        }))
+    : [];
+
+  const safeRecentPlays: RecentPlayEntry[] = Array.isArray(obj.recentPlays)
+    ? obj.recentPlays
+        .filter(
+          (entry): entry is RecentPlayEntry =>
+            Boolean(entry) &&
+            typeof entry === 'object' &&
+            isValidPersistedTrack(entry.track) &&
+            typeof entry.playedAt === 'number' &&
+            Number.isFinite(entry.playedAt)
+        )
+        .slice(0, 40)
+    : [];
+
+  const quality: AudioQuality =
+    typeof obj.quality === 'string' && VALID_QUALITIES.has(obj.quality as AudioQuality)
+      ? (obj.quality as AudioQuality)
+      : '320kbps';
+
+  const displayName =
+    typeof obj.displayName === 'string' && obj.displayName.trim()
+      ? obj.displayName.trim().slice(0, 60)
+      : 'Alisa Listener';
+
+  return {
+    version: 1,
+    exportedAt:
+      typeof obj.exportedAt === 'number' && Number.isFinite(obj.exportedAt)
+        ? obj.exportedAt
+        : Date.now(),
+    displayName,
+    quality,
+    favorites: safeFavorites,
+    playlists: safePlaylists,
+    recentPlays: safeRecentPlays,
+    tasteProfile: obj.tasteProfile as LibraryBackupPayload['tasteProfile'],
+  };
+}
+
+async function fetchWithDriveTimeout(url: string, init?: RequestInit): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DRIVE_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 let gsiScriptPromise: Promise<void> | null = null;
@@ -118,7 +235,7 @@ export async function signInWithGoogleDrive(): Promise<GoogleUserProfile> {
     }
   );
 
-  const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+  const userRes = await fetchWithDriveTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
     headers: {
       Authorization: `Bearer ${tokenData.accessToken}`,
     },
@@ -142,8 +259,10 @@ export async function signInWithGoogleDrive(): Promise<GoogleUserProfile> {
     expiresAt: Date.now() + tokenData.expiresIn * 1000,
   };
 
+  // Store OAuth session in sessionStorage (not persistent localStorage) and clear any legacy key
   try {
-    localStorage.setItem(GOOGLE_USER_STORAGE_KEY, JSON.stringify(profile));
+    sessionStorage.setItem(GOOGLE_USER_STORAGE_KEY, JSON.stringify(profile));
+    localStorage.removeItem(GOOGLE_USER_STORAGE_KEY);
   } catch {
     // Ignore storage quota issues
   }
@@ -153,10 +272,27 @@ export async function signInWithGoogleDrive(): Promise<GoogleUserProfile> {
 
 export function loadSavedGoogleUser(): GoogleUserProfile | null {
   try {
-    const raw = localStorage.getItem(GOOGLE_USER_STORAGE_KEY);
+    // Clean up any legacy persistent localStorage token from earlier versions
+    try {
+      localStorage.removeItem(GOOGLE_USER_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+
+    const raw = sessionStorage.getItem(GOOGLE_USER_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as GoogleUserProfile;
-    if (!parsed.accessToken || !parsed.name) return null;
+    if (
+      !parsed ||
+      typeof parsed.accessToken !== 'string' ||
+      !parsed.accessToken.trim() ||
+      typeof parsed.name !== 'string' ||
+      !parsed.name.trim() ||
+      isGoogleTokenExpired(parsed)
+    ) {
+      sessionStorage.removeItem(GOOGLE_USER_STORAGE_KEY);
+      return null;
+    }
     return parsed;
   } catch {
     return null;
@@ -165,6 +301,7 @@ export function loadSavedGoogleUser(): GoogleUserProfile | null {
 
 export function signOutGoogleUser(token?: string): void {
   try {
+    sessionStorage.removeItem(GOOGLE_USER_STORAGE_KEY);
     localStorage.removeItem(GOOGLE_USER_STORAGE_KEY);
     if (token && window.google?.accounts?.oauth2?.revoke) {
       window.google.accounts.oauth2.revoke(token);
@@ -177,7 +314,7 @@ export function signOutGoogleUser(token?: string): void {
 async function findSyncFileId(accessToken: string): Promise<string | null> {
   const query = encodeURIComponent(`name='${SYNC_FILENAME}' and trashed=false`);
   const url = `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${query}&fields=files(id,name,modifiedTime)&pageSize=1`;
-  const res = await fetch(url, {
+  const res = await fetchWithDriveTimeout(url, {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
@@ -198,7 +335,7 @@ export async function syncLibraryToGoogleDrive(
   const bodyJson = JSON.stringify(payload);
 
   if (existingId) {
-    const updateRes = await fetch(
+    const updateRes = await fetchWithDriveTimeout(
       `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingId)}?uploadType=media`,
       {
         method: 'PATCH',
@@ -231,7 +368,7 @@ export async function syncLibraryToGoogleDrive(
     `${bodyJson}\r\n` +
     `--${boundary}--`;
 
-  const createRes = await fetch(
+  const createRes = await fetchWithDriveTimeout(
     'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart',
     {
       method: 'POST',
@@ -255,7 +392,7 @@ export async function restoreLibraryFromGoogleDrive(
   const existingId = await findSyncFileId(accessToken);
   if (!existingId) return null;
 
-  const res = await fetch(
+  const res = await fetchWithDriveTimeout(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existingId)}?alt=media`,
     {
       headers: {
@@ -269,7 +406,6 @@ export async function restoreLibraryFromGoogleDrive(
     throw new Error(`Drive restore failed (${res.status})`);
   }
 
-  const parsed = (await res.json()) as LibraryBackupPayload;
-  if (!parsed || typeof parsed !== 'object') return null;
-  return parsed;
+  const parsed: unknown = await res.json();
+  return sanitizeBackupPayload(parsed);
 }
