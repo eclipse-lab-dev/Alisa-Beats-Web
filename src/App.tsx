@@ -67,6 +67,7 @@ import {
   markYouTubeVideoFailed,
   resolveFullLengthTrack,
   searchFullLengthTracks,
+  setPreferredAudioQuality,
 } from './services/musicApi';
 import { DEFAULT_REMOTE_CONFIG, fetchRemoteAppConfig } from './services/remoteConfig';
 import {
@@ -112,6 +113,30 @@ const STORAGE_KEYS = {
   PLAYLISTS: 'alisa_beats_playlists_v1',
   LAST_SYNCED: 'alisa_beats_last_synced_v1',
 };
+
+function readStorageString(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorageString(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota or restricted WebView errors
+  }
+}
+
+function removeStorageKey(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function readStorageJson<T>(key: string, fallback: T): T {
   try {
@@ -197,11 +222,14 @@ export default function App() {
 
   // Library & Guest Taste Preferences (zero hardcoded default songs)
   const [displayName, setDisplayName] = useState<string>(
-    () => localStorage.getItem(STORAGE_KEYS.DISPLAY_NAME) || 'Alisa Listener'
+    () => readStorageString(STORAGE_KEYS.DISPLAY_NAME) || 'Alisa Listener'
   );
-  const [audioQuality, setAudioQuality] = useState<AudioQuality>(
-    () => (localStorage.getItem(STORAGE_KEYS.QUALITY) as AudioQuality) || '320kbps'
-  );
+  const [audioQuality, setAudioQuality] = useState<AudioQuality>(() => {
+    const stored = readStorageString(STORAGE_KEYS.QUALITY);
+    return stored === 'balanced' || stored === '320kbps' || stored === 'lossless'
+      ? stored
+      : '320kbps';
+  });
   const [favorites, setFavorites] = useState<Track[]>(() =>
     readStorageJson<Track[]>(STORAGE_KEYS.FAVORITES, []).filter(
       (t) => t && t.source !== 'local' && !t.audioUrl?.startsWith('blob:')
@@ -218,7 +246,7 @@ export default function App() {
   const [googleUser, setGoogleUser] = useState<GoogleUserProfile | null>(() => loadSavedGoogleUser());
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => {
-    const raw = localStorage.getItem(STORAGE_KEYS.LAST_SYNCED);
+    const raw = readStorageString(STORAGE_KEYS.LAST_SYNCED);
     return raw ? Number(raw) || null : null;
   });
   const [relativeNow, setRelativeNow] = useState(() => Date.now());
@@ -317,6 +345,7 @@ export default function App() {
   const lyricsRequestIdRef = useRef(0);
   const playbackRequestIdRef = useRef<number>(0);
   const consecutiveEngineErrorsRef = useRef<number>(0);
+  const audioLoadWatchdogRef = useRef<number | null>(null);
   const pendingMetadataRestoreRef = useRef<(() => void) | null>(null);
   const localBlobUrlsRef = useRef<Set<string>>(new Set());
   const handleNextRef = useRef<() => void>(() => {});
@@ -487,11 +516,8 @@ export default function App() {
   }, [displayName]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.QUALITY, audioQuality);
-    } catch {
-      // Ignore
-    }
+    setPreferredAudioQuality(audioQuality);
+    writeStorageString(STORAGE_KEYS.QUALITY, audioQuality);
   }, [audioQuality]);
 
   useEffect(() => {
@@ -851,13 +877,21 @@ export default function App() {
     setTopMixes(plan.topMixes);
   }, [tasteProfile, recentPlays, favorites]);
 
+  const clearAudioLoadWatchdog = useCallback(() => {
+    if (audioLoadWatchdogRef.current !== null) {
+      window.clearTimeout(audioLoadWatchdogRef.current);
+      audioLoadWatchdogRef.current = null;
+    }
+  }, []);
+
   const clearPendingAudioMetadataListener = useCallback(() => {
+    clearAudioLoadWatchdog();
     const audio = audioRef.current;
     if (audio && pendingMetadataRestoreRef.current) {
       audio.removeEventListener('loadedmetadata', pendingMetadataRestoreRef.current);
       pendingMetadataRestoreRef.current = null;
     }
-  }, []);
+  }, [clearAudioLoadWatchdog]);
 
   const stopAllEngines = useCallback(() => {
     clearPendingAudioMetadataListener();
@@ -1548,20 +1582,46 @@ export default function App() {
     const audio = audioRef.current;
     if (!audio) return;
 
+    const armAudioWatchdog = () => {
+      clearAudioLoadWatchdog();
+      const requestId = playbackRequestIdRef.current;
+      audioLoadWatchdogRef.current = window.setTimeout(() => {
+        audioLoadWatchdogRef.current = null;
+        if (activeEngineRef.current !== 'audio' || playbackRequestIdRef.current !== requestId) return;
+        if (!audio.getAttribute('src') || audio.ended) return;
+        audio.pause();
+        setIsBuffering(false);
+        setIsPlaying(false);
+        consecutiveEngineErrorsRef.current += 1;
+        const trackTitle = currentTrackRef.current?.title || 'this track';
+        const msg = `Stream timed out for "${trackTitle}".`;
+        setPlaybackError(msg);
+        if (queueRef.current.length > 1 && consecutiveEngineErrorsRef.current < 3) {
+          showToast(`${msg} Skipping to next track.`);
+          handleNextRef.current();
+        } else {
+          showToast(msg);
+        }
+      }, 14000);
+    };
     const onLoadStart = () => {
       if (activeEngineRef.current !== 'audio' || !audio.src) return;
       setIsBuffering(true);
+      armAudioWatchdog();
     };
     const onWaiting = () => {
       if (activeEngineRef.current !== 'audio') return;
       setIsBuffering(true);
+      armAudioWatchdog();
     };
     const onCanPlay = () => {
       if (activeEngineRef.current !== 'audio') return;
+      clearAudioLoadWatchdog();
       setIsBuffering(false);
     };
     const onPlaying = () => {
       if (activeEngineRef.current !== 'audio') return;
+      clearAudioLoadWatchdog();
       consecutiveEngineErrorsRef.current = 0;
       setIsBuffering(false);
       setIsPlaying(true);
@@ -1569,6 +1629,7 @@ export default function App() {
     };
     const onPause = () => {
       if (activeEngineRef.current !== 'audio') return;
+      clearAudioLoadWatchdog();
       if (!audio.ended) {
         setIsBuffering(false);
         setIsPlaying(false);
@@ -1588,6 +1649,7 @@ export default function App() {
     };
     const onEnded = () => {
       if (activeEngineRef.current !== 'audio') return;
+      clearAudioLoadWatchdog();
       setIsBuffering(false);
       if (repeatRef.current === 'one') {
         audio.currentTime = 0;
@@ -1599,12 +1661,19 @@ export default function App() {
     const onError = () => {
       if (activeEngineRef.current !== 'audio') return;
       if (!audio.getAttribute('src')) return;
+      clearAudioLoadWatchdog();
       setIsBuffering(false);
       setIsPlaying(false);
+      consecutiveEngineErrorsRef.current += 1;
       const trackTitle = currentTrackRef.current?.title || 'this track';
       const msg = `Unable to play "${trackTitle}". Audio source unavailable.`;
       setPlaybackError(msg);
-      showToast(msg);
+      if (queueRef.current.length > 1 && consecutiveEngineErrorsRef.current < 3) {
+        showToast(`${msg} Skipping to next track.`);
+        handleNextRef.current();
+      } else {
+        showToast(msg);
+      }
     };
 
     audio.addEventListener('loadstart', onLoadStart);
@@ -1633,7 +1702,7 @@ export default function App() {
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('error', onError);
     };
-  }, [clearPendingAudioMetadataListener, showToast]);
+  }, [clearAudioLoadWatchdog, clearPendingAudioMetadataListener, showToast]);
 
   // Revoke all local audio Blob URLs on unmount to prevent memory leaks
   useEffect(() => {
@@ -1921,19 +1990,31 @@ export default function App() {
       setGoogleUser(user);
       if (user.name) setDisplayName(user.name);
       showToast(`Signed in as ${user.name}`);
-      // Auto-check Drive backup when signing in
+      // Auto-check Drive backup when signing in without silently wiping existing local library data
       const remote = await restoreLibraryFromGoogleDrive(user.accessToken).catch(() => null);
       if (remote && (remote.playlists?.length || remote.favorites?.length)) {
-        applyBackupPayload(remote);
-        setLastSyncedAt(Date.now());
-        showToast('Restored library from Google Drive');
+        const hasLocalData = userPlaylists.length > 0 || favorites.length > 0;
+        const shouldRestore =
+          !hasLocalData ||
+          window.confirm(
+            'A Google Drive backup was found. Replace your current local playlists and favorites with the cloud backup?'
+          );
+        if (shouldRestore) {
+          applyBackupPayload(remote);
+          const syncedNow = Date.now();
+          setLastSyncedAt(syncedNow);
+          writeStorageString(STORAGE_KEYS.LAST_SYNCED, String(syncedNow));
+          showToast('Restored library from Google Drive');
+        } else {
+          showToast('Kept local library. Use Sync Now to update Google Drive.');
+        }
       }
     } catch (err) {
       showToast((err as Error).message || 'Google Sign-In failed');
     } finally {
       setIsSyncingDrive(false);
     }
-  }, [applyBackupPayload, showToast]);
+  }, [applyBackupPayload, favorites.length, showToast, userPlaylists.length]);
 
   const handleGoogleSignOut = useCallback(() => {
     signOutGoogleUser(googleUser?.accessToken);
@@ -1954,7 +2035,7 @@ export default function App() {
       await syncLibraryToGoogleDrive(googleUser.accessToken, buildBackupPayload());
       const now = Date.now();
       setLastSyncedAt(now);
-      localStorage.setItem(STORAGE_KEYS.LAST_SYNCED, String(now));
+      writeStorageString(STORAGE_KEYS.LAST_SYNCED, String(now));
       showToast('Library synced to Google Drive');
     } catch (err) {
       if ((err as Error).message === 'SESSION_EXPIRED') {
@@ -1984,10 +2065,20 @@ export default function App() {
         showToast('No cloud backup found yet in Drive');
         return;
       }
+      const hasLocalData = userPlaylists.length > 0 || favorites.length > 0;
+      if (
+        hasLocalData &&
+        !window.confirm(
+          'Replace your current local playlists, favorites, and history with the Google Drive backup?'
+        )
+      ) {
+        showToast('Restore cancelled — local library kept');
+        return;
+      }
       applyBackupPayload(remote);
       const now = Date.now();
       setLastSyncedAt(now);
-      localStorage.setItem(STORAGE_KEYS.LAST_SYNCED, String(now));
+      writeStorageString(STORAGE_KEYS.LAST_SYNCED, String(now));
       showToast('Restored library from Google Drive');
     } catch (err) {
       if ((err as Error).message === 'SESSION_EXPIRED') {
@@ -2000,7 +2091,7 @@ export default function App() {
     } finally {
       setIsSyncingDrive(false);
     }
-  }, [googleUser, applyBackupPayload, showToast]);
+  }, [googleUser, applyBackupPayload, favorites.length, showToast, userPlaylists.length]);
 
   // Compute 3-line lyrics window for Featured Hero (synced only when real LRC timestamps exist)
   const activeLyricIndex = useMemo(() => {
@@ -3202,7 +3293,7 @@ export default function App() {
                                 setRecentPlays([]);
                                 setTasteProfile(emptyProfile);
                                 saveTasteProfile(emptyProfile);
-                                localStorage.removeItem(STORAGE_KEYS.RECENT);
+                                removeStorageKey(STORAGE_KEYS.RECENT);
                                 showToast('Play history cleared');
                               }}
                               className="h-10 px-4 rounded-full bg-rose-500/10 hover:bg-rose-500/20 border border-rose-400/30 text-xs font-semibold text-rose-200 flex items-center gap-2 whitespace-nowrap"
@@ -4149,7 +4240,13 @@ export default function App() {
         }}
         onChangeQuality={(q) => {
           setAudioQuality(q);
-          showToast(`Audio quality set to ${q}`);
+          const label =
+            q === 'balanced'
+              ? 'Balanced (160 kbps preferred)'
+              : q === '320kbps'
+                ? 'High (up to 320 kbps preferred)'
+                : 'Best Available (source dependent)';
+          showToast(`Audio preference: ${label}`);
         }}
         onReplaySplash={() => setShowSplash(true)}
         onInstallPWA={installPWA}
@@ -4158,7 +4255,7 @@ export default function App() {
           setRecentPlays([]);
           setTasteProfile(emptyProfile);
           saveTasteProfile(emptyProfile);
-          localStorage.removeItem(STORAGE_KEYS.RECENT);
+          removeStorageKey(STORAGE_KEYS.RECENT);
           showToast('Listening history and taste profile cleared');
         }}
         onGoogleSignIn={handleGoogleSignIn}
