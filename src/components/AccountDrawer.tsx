@@ -263,7 +263,8 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
                     <>
                       <p className="text-xs text-slate-300 leading-relaxed">
                         Sign in with Google to back up your playlists, favorites, history, and taste
-                        profile privately inside your Google Drive app folder.
+                        profile privately inside your Google Drive app folder. Local audio files
+                        added from your device stay on-device and are not uploaded.
                       </p>
                       {googleConfigured ? (
                         <button
@@ -382,11 +383,16 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
                         {opt === 'balanced'
                           ? 'Balanced'
                           : opt === '320kbps'
-                            ? '320 kbps'
-                            : 'Lossless'}
+                            ? 'High (320)'
+                            : 'Best Avail.'}
                       </button>
                     ))}
                   </div>
+                  <p className="mt-2 text-[11px] text-slate-400 leading-relaxed">
+                    Balanced prefers 160 kbps when available; High prefers up to 320 kbps from
+                    JioSaavn. Actual bitrate depends on the source provider (lossless applies only
+                    to local FLAC/WAV files).
+                  </p>
                 </div>
 
                 {/* Library Backup (.json) */}
