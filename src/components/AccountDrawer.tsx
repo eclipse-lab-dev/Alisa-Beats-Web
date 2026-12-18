@@ -18,6 +18,7 @@ import {
   User,
   X,
 } from 'lucide-react';
+import { useAnimatedMount } from '../hooks/useAnimatedMount';
 import { isGoogleSignInConfigured } from '../services/googleSync';
 import type { AudioQuality, GoogleUserProfile } from '../types/music';
 import { ALISA_APK_URL } from '../utils/deepLinks';
@@ -81,6 +82,7 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const googleConfigured = isGoogleSignInConfigured();
+  const { mounted, visible } = useAnimatedMount(open, 260);
 
   useEffect(() => {
     setDraftName(displayName);
@@ -101,7 +103,7 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, subView, onChangeSubView, onClose]);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   const handleSaveName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -127,14 +129,18 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/75 backdrop-blur-sm"
+      className={`fixed inset-0 z-50 flex justify-end transition-all duration-250 ${
+        visible ? 'bg-black/75 backdrop-blur-sm opacity-100' : 'bg-black/0 backdrop-blur-none opacity-0'
+      }`}
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="Account, Settings, and About Alisa Beats"
     >
       <aside
-        className="w-full max-w-md h-full bg-[#131126] border-l border-[rgba(244,180,224,0.22)] shadow-2xl flex flex-col text-slate-100"
+        className={`w-full max-w-md h-full bg-[#131126] border-l border-[rgba(244,180,224,0.22)] shadow-2xl flex flex-col text-slate-100 transition-transform duration-300 ease-[cubic-bezier(0.22,1.08,0.36,1)] ${
+          visible ? 'translate-x-0' : 'translate-x-full'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         <input
@@ -153,7 +159,7 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => onChangeSubView('main')}
-                className="min-w-[44px] min-h-[44px] -ml-2 flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
+                className="ab-ripple-host ab-tactile min-w-[44px] min-h-[44px] -ml-2 flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10"
                 aria-label="Back to account menu"
               >
                 <ArrowLeft className="w-5 h-5" />
@@ -176,7 +182,7 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
+            className="ab-ripple-host ab-tactile min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/10"
             aria-label="Close drawer"
           >
             <X className="w-5 h-5" />
@@ -184,7 +190,7 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
         </div>
 
         {/* Drawer Body */}
-        <div className="flex-1 overflow-y-auto ab-scrollbar px-5 sm:px-6 py-5 space-y-6">
+        <div key={subView} className="flex-1 overflow-y-auto ab-scrollbar px-5 sm:px-6 py-5 space-y-6 animate-ab-view-enter">
           {subView === 'main' && (
             <>
               {/* Google Account & Drive AppData Sync */}
@@ -322,7 +328,7 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => onChangeSubView('settings')}
-                  className="w-full min-h-[54px] px-4 py-3 rounded-2xl bg-[#1b1833] hover:bg-[#231f42] border border-white/10 flex items-center justify-between gap-3 text-left transition-colors"
+                  className="ab-ripple-host ab-tactile w-full min-h-[54px] px-4 py-3 rounded-2xl bg-[#1b1833] hover:bg-[#231f42] border border-white/10 flex items-center justify-between gap-3 text-left"
                 >
                   <div className="flex items-center gap-3">
                     <Sliders className="w-4 h-4 text-pink-300 shrink-0" />
@@ -339,7 +345,7 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => onChangeSubView('about')}
-                  className="w-full min-h-[54px] px-4 py-3 rounded-2xl bg-[#1b1833] hover:bg-[#231f42] border border-white/10 flex items-center justify-between gap-3 text-left transition-colors"
+                  className="ab-ripple-host ab-tactile w-full min-h-[54px] px-4 py-3 rounded-2xl bg-[#1b1833] hover:bg-[#231f42] border border-white/10 flex items-center justify-between gap-3 text-left"
                 >
                   <div className="flex items-center gap-3">
                     <Info className="w-4 h-4 text-sky-300 shrink-0" />

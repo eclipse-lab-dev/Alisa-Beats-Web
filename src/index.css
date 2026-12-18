@@ -22,6 +22,19 @@
     color: #f4f2fb;
     font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
     overflow-x: hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  *,
+  *::before,
+  *::after {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a,
+  [role='button'] {
+    touch-action: manipulation;
   }
 
   h1,
@@ -75,6 +88,136 @@
   background-color: #131126;
   border: 1px solid rgba(244, 180, 224, 0.24);
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
+}
+
+/* Tap Ripple & Tactile Spring Press Physics */
+.ab-ripple-host {
+  position: relative;
+  overflow: hidden;
+}
+
+.ab-ripple-wave {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  z-index: 20;
+  transform: translate(-50%, -50%) scale(0);
+  background: radial-gradient(
+    circle,
+    rgba(249, 168, 212, 0.44) 0%,
+    rgba(192, 132, 252, 0.26) 44%,
+    rgba(147, 197, 253, 0.14) 68%,
+    transparent 76%
+  );
+  will-change: transform, opacity;
+  animation: ab-ripple-expand 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes ab-ripple-expand {
+  0% {
+    transform: translate(-50%, -50%) scale(0);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0;
+  }
+}
+
+.ab-tactile {
+  transition:
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 150ms ease,
+    background-color 180ms ease,
+    border-color 180ms ease,
+    box-shadow 220ms ease;
+}
+
+.ab-tactile:active {
+  transform: scale(0.96);
+  filter: brightness(1.1);
+}
+
+/* Live Bouncing 3-Bar Equalizer */
+@keyframes ab-eq-bar {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+  }
+  45% {
+    transform: scaleY(1);
+  }
+  70% {
+    transform: scaleY(0.54);
+  }
+}
+
+.ab-eq-bar {
+  transform-origin: bottom;
+  will-change: transform;
+  transition: transform 220ms ease;
+}
+
+.ab-eq-bar-playing-1 {
+  animation: ab-eq-bar 0.78s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.ab-eq-bar-playing-2 {
+  animation: ab-eq-bar 0.64s cubic-bezier(0.4, 0, 0.2, 1) 0.18s infinite;
+}
+
+.ab-eq-bar-playing-3 {
+  animation: ab-eq-bar 0.86s cubic-bezier(0.4, 0, 0.2, 1) 0.32s infinite;
+}
+
+/* Breathing Sakura-Lavender Glow Halo on Active Play/Pause Button */
+@keyframes ab-play-halo {
+  0%,
+  100% {
+    box-shadow:
+      0 0 18px rgba(249, 168, 212, 0.44),
+      0 0 34px rgba(192, 132, 252, 0.22);
+  }
+  50% {
+    box-shadow:
+      0 0 28px rgba(249, 168, 212, 0.72),
+      0 0 54px rgba(147, 197, 253, 0.4);
+  }
+}
+
+.ab-play-halo {
+  animation: ab-play-halo 2.2s ease-in-out infinite;
+}
+
+/* Screen Tab Entrance & Track Artwork Crossfade */
+@keyframes ab-view-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-ab-view-enter {
+  animation: ab-view-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes ab-art-crossfade {
+  0% {
+    opacity: 0.45;
+    transform: scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-ab-art-crossfade {
+  animation: ab-art-crossfade 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .ab-scrollbar::-webkit-scrollbar {
@@ -208,9 +351,19 @@ input[type='range'].ab-range::-moz-range-thumb {
   .animate-ab-ring-1,
   .animate-ab-ring-2,
   .animate-ab-emblem,
-  .animate-ab-wordmark {
+  .animate-ab-wordmark,
+  .animate-ab-view-enter,
+  .animate-ab-art-crossfade,
+  .ab-play-halo,
+  .ab-eq-bar-playing-1,
+  .ab-eq-bar-playing-2,
+  .ab-eq-bar-playing-3,
+  .ab-ripple-wave {
     animation: none !important;
     opacity: 1 !important;
+    transform: none !important;
+  }
+  .ab-tactile:active {
     transform: none !important;
   }
 }

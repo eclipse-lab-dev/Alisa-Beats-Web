@@ -15,6 +15,7 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
+import { useAnimatedMount } from '../hooks/useAnimatedMount';
 import type { Track, UserPlaylist } from '../types/music';
 import { buildPlatformLinks } from '../utils/deepLinks';
 import { TrackArtwork } from './TrackArtwork';
@@ -49,9 +50,17 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
   copiedTrackId,
 }) => {
   const [showPlaylistPicker, setShowPlaylistPicker] = useState(false);
+  const [renderedTrack, setRenderedTrack] = useState<Track | null>(track);
+  const { mounted, visible } = useAnimatedMount(Boolean(track), 240);
 
   useEffect(() => {
-    setShowPlaylistPicker(false);
+    if (track) {
+      setRenderedTrack(track);
+      setShowPlaylistPicker(false);
+    }
+  }, [track]);
+
+  useEffect(() => {
     if (!track) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -60,41 +69,48 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [track, onClose]);
 
-  if (!track) return null;
+  if (!mounted || !renderedTrack) return null;
 
-  const links = buildPlatformLinks(track);
-  const isCopied = copiedTrackId === track.id;
+  const activeTrack = track || renderedTrack;
+  const links = buildPlatformLinks(activeTrack);
+  const isCopied = copiedTrackId === activeTrack.id;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+      className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 transition-all duration-200 ${
+        visible ? 'bg-black/75 backdrop-blur-sm opacity-100' : 'bg-black/0 backdrop-blur-none opacity-0'
+      }`}
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label={`Options for ${track.title}`}
+      aria-label={`Options for ${activeTrack.title}`}
     >
       <div
-        className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl ab-modal-surface p-5 text-slate-100 max-h-[90vh] overflow-y-auto ab-scrollbar"
+        className={`w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl ab-modal-surface p-5 text-slate-100 max-h-[90vh] overflow-y-auto ab-scrollbar transition-all duration-250 ease-[cubic-bezier(0.22,1.08,0.36,1)] ${
+          visible
+            ? 'translate-y-0 sm:scale-100 opacity-100'
+            : 'translate-y-8 sm:translate-y-3 sm:scale-95 opacity-0'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 pb-4 border-b border-white/10">
           <div className="flex items-center gap-3 min-w-0">
             <TrackArtwork
-              src={track.artwork}
-              fallbackSrc={track.fallbackArtwork}
-              alt={track.title}
+              src={activeTrack.artwork}
+              fallbackSrc={activeTrack.fallbackArtwork}
+              alt={activeTrack.title}
               className="w-12 h-12"
               roundedClass="rounded-xl"
             />
             <div className="min-w-0">
-              <p className="text-sm font-semibold text-white truncate">{track.title}</p>
-              <p className="text-xs text-slate-300 truncate">{track.artist}</p>
+              <p className="text-sm font-semibold text-white truncate">{activeTrack.title}</p>
+              <p className="text-xs text-slate-300 truncate">{activeTrack.artist}</p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
+            className="ab-ripple-host ab-tactile min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/10"
             aria-label="Close track options"
           >
             <X className="w-5 h-5" />
@@ -107,9 +123,9 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
               type="button"
               onClick={() => {
                 onClose();
-                onOpenInApp(track);
+                onOpenInApp(activeTrack);
               }}
-              className="w-full min-h-[46px] px-4 py-2.5 rounded-xl ab-accent-gradient text-[#090814] font-semibold text-sm flex items-center justify-between gap-3 shadow-[0_8px_22px_rgba(249,168,212,0.24)] hover:opacity-95 transition-opacity"
+              className="ab-ripple-host ab-tactile w-full min-h-[46px] px-4 py-2.5 rounded-xl ab-accent-gradient text-[#090814] font-semibold text-sm flex items-center justify-between gap-3 shadow-[0_8px_22px_rgba(249,168,212,0.24)] hover:opacity-95"
             >
               <span className="flex items-center gap-2.5">
                 <Smartphone className="w-4 h-4 shrink-0" />
@@ -122,10 +138,10 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
           <button
             type="button"
             onClick={() => {
-              onPlayTrack(track);
+              onPlayTrack(activeTrack);
               onClose();
             }}
-            className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#1b1833] hover:bg-[#242044] text-sm font-medium text-white flex items-center gap-3 transition-colors"
+            className="ab-ripple-host ab-tactile w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#1b1833] hover:bg-[#242044] text-sm font-medium text-white flex items-center gap-3"
           >
             <Play className="w-4 h-4 text-pink-300 shrink-0" />
             <span>Play Now</span>
@@ -136,7 +152,7 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
             <button
               type="button"
               onClick={() => setShowPlaylistPicker((prev) => !prev)}
-              className="w-full min-h-[44px] px-3.5 py-2 text-sm font-medium text-white flex items-center justify-between hover:bg-[#242044] transition-colors"
+              className="ab-ripple-host ab-tactile w-full min-h-[44px] px-3.5 py-2 text-sm font-medium text-white flex items-center justify-between hover:bg-[#242044]"
             >
               <span className="flex items-center gap-3">
                 <ListPlus className="w-4 h-4 text-purple-300 shrink-0" />
@@ -150,15 +166,15 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
             </button>
 
             {showPlaylistPicker && (
-              <div className="border-t border-white/10 bg-[#15122b] p-2 space-y-1">
+              <div className="border-t border-white/10 bg-[#15122b] p-2 space-y-1 animate-ab-view-enter">
                 {playlists.map((pl) => {
-                  const inPlaylist = pl.tracks.some((t) => t.id === track.id);
+                  const inPlaylist = pl.tracks.some((t) => t.id === activeTrack.id);
                   return (
                     <button
                       key={pl.id}
                       type="button"
-                      onClick={() => onToggleTrackInPlaylist(pl.id, track)}
-                      className="w-full min-h-[40px] px-3 py-1.5 rounded-lg hover:bg-white/[0.06] text-xs text-slate-200 flex items-center justify-between gap-2 transition-colors"
+                      onClick={() => onToggleTrackInPlaylist(pl.id, activeTrack)}
+                      className="ab-ripple-host ab-tactile w-full min-h-[40px] px-3 py-1.5 rounded-lg hover:bg-white/[0.06] text-xs text-slate-200 flex items-center justify-between gap-2"
                     >
                       <span className="flex items-center gap-2 min-w-0">
                         <ListMusic className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -176,11 +192,11 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const target = track;
+                    const target = activeTrack;
                     onClose();
                     onOpenCreatePlaylistWithTrack(target);
                   }}
-                  className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-pink-500/10 hover:bg-pink-500/20 border border-pink-300/25 text-xs font-semibold text-pink-200 flex items-center gap-2 transition-colors"
+                  className="ab-ripple-host ab-tactile w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-pink-500/10 hover:bg-pink-500/20 border border-pink-300/25 text-xs font-semibold text-pink-200 flex items-center gap-2"
                 >
                   <Plus className="w-3.5 h-3.5 shrink-0" />
                   <span>Create New Playlist</span>
@@ -198,7 +214,7 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
                 href={links.spotify}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#19162f] hover:bg-[#231f42] text-sm text-slate-200 flex items-center justify-between transition-colors"
+                className="ab-ripple-host ab-tactile w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#19162f] hover:bg-[#231f42] text-sm text-slate-200 flex items-center justify-between"
               >
                 <span className="flex items-center gap-2.5">
                   <Disc3 className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -210,7 +226,7 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
                 href={links.youtubeMusic}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#19162f] hover:bg-[#231f42] text-sm text-slate-200 flex items-center justify-between transition-colors"
+                className="ab-ripple-host ab-tactile w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#19162f] hover:bg-[#231f42] text-sm text-slate-200 flex items-center justify-between"
               >
                 <span className="flex items-center gap-2.5">
                   <Play className="w-4 h-4 text-rose-400 shrink-0" />
@@ -222,7 +238,7 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
                 href={links.jiosaavn}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#19162f] hover:bg-[#231f42] text-sm text-slate-200 flex items-center justify-between transition-colors"
+                className="ab-ripple-host ab-tactile w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#19162f] hover:bg-[#231f42] text-sm text-slate-200 flex items-center justify-between"
               >
                 <span className="flex items-center gap-2.5">
                   <Radio className="w-4 h-4 text-sky-300 shrink-0" />
@@ -236,8 +252,8 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
           <div className="grid grid-cols-2 gap-2 pt-1">
             <button
               type="button"
-              onClick={() => onToggleFavorite(track)}
-              className={`min-h-[44px] px-3 py-2 rounded-xl border text-sm font-medium flex items-center justify-center gap-2 transition-colors ${
+              onClick={() => onToggleFavorite(activeTrack)}
+              className={`ab-ripple-host ab-tactile min-h-[44px] px-3 py-2 rounded-xl border text-sm font-medium flex items-center justify-center gap-2 ${
                 isFavorite
                   ? 'bg-pink-500/15 border-pink-300/40 text-pink-200'
                   : 'bg-[#1b1833] border-white/10 text-slate-200 hover:bg-[#242044]'
@@ -249,8 +265,8 @@ export const TrackOptionsModal: React.FC<TrackOptionsModalProps> = ({
 
             <button
               type="button"
-              onClick={() => onCopyLink(track)}
-              className="min-h-[44px] px-3 py-2 rounded-xl bg-[#1b1833] hover:bg-[#242044] border border-white/10 text-sm font-medium text-slate-200 flex items-center justify-center gap-2 transition-colors"
+              onClick={() => onCopyLink(activeTrack)}
+              className="ab-ripple-host ab-tactile min-h-[44px] px-3 py-2 rounded-xl bg-[#1b1833] hover:bg-[#242044] border border-white/10 text-sm font-medium text-slate-200 flex items-center justify-center gap-2"
             >
               {isCopied ? (
                 <>

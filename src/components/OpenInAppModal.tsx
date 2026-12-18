@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { Download, ExternalLink, Smartphone, X } from 'lucide-react';
+import { useAnimatedMount } from '../hooks/useAnimatedMount';
 import type { Track } from '../types/music';
 import { ALISA_APK_URL, buildAndroidIntentUrl, isAndroidBrowser } from '../utils/deepLinks';
 import { BrandMark } from './BrandMark';
@@ -12,6 +13,8 @@ interface OpenInAppModalProps {
 }
 
 export const OpenInAppModal: React.FC<OpenInAppModalProps> = ({ open, track, onClose }) => {
+  const { mounted, visible } = useAnimatedMount(open, 240);
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -21,21 +24,25 @@ export const OpenInAppModal: React.FC<OpenInAppModalProps> = ({ open, track, onC
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   const intentUrl = buildAndroidIntentUrl(track);
   const onAndroid = isAndroidBrowser();
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-4 transition-all duration-200 ${
+        visible ? 'bg-black/75 backdrop-blur-sm opacity-100' : 'bg-black/0 backdrop-blur-none opacity-0'
+      }`}
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="open-in-app-title"
     >
       <div
-        className="w-full max-w-md rounded-2xl ab-modal-surface p-6 text-slate-100"
+        className={`w-full max-w-md rounded-2xl ab-modal-surface p-6 text-slate-100 transition-all duration-250 ease-[cubic-bezier(0.22,1.08,0.36,1)] ${
+          visible ? 'scale-100 translate-y-0 opacity-100' : 'scale-95 translate-y-4 opacity-0'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
@@ -51,7 +58,7 @@ export const OpenInAppModal: React.FC<OpenInAppModalProps> = ({ open, track, onC
           <button
             type="button"
             onClick={onClose}
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
+            className="ab-ripple-host ab-tactile min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/10"
             aria-label="Close dialog"
           >
             <X className="w-5 h-5" />
@@ -83,7 +90,7 @@ export const OpenInAppModal: React.FC<OpenInAppModalProps> = ({ open, track, onC
         <div className="mt-5 flex flex-col gap-2.5">
           <a
             href={intentUrl}
-            className="w-full min-h-[46px] px-4 py-2.5 rounded-xl ab-accent-gradient text-[#090814] font-semibold text-sm flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(249,168,212,0.28)] hover:opacity-95 transition-opacity whitespace-nowrap"
+            className="ab-ripple-host ab-tactile w-full min-h-[46px] px-4 py-2.5 rounded-xl ab-accent-gradient text-[#090814] font-semibold text-sm flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(249,168,212,0.28)] hover:opacity-95 whitespace-nowrap"
           >
             <Smartphone className="w-4 h-4 shrink-0" />
             <span>Open in Alisa Beats App</span>
@@ -94,7 +101,7 @@ export const OpenInAppModal: React.FC<OpenInAppModalProps> = ({ open, track, onC
             href={ALISA_APK_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#1e1b38] hover:bg-[#272347] border border-[rgba(244,180,224,0.24)] text-pink-100 font-medium text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+            className="ab-ripple-host ab-tactile w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#1e1b38] hover:bg-[#272347] border border-[rgba(244,180,224,0.24)] text-pink-100 font-medium text-sm flex items-center justify-center gap-2 whitespace-nowrap"
           >
             <Download className="w-4 h-4 shrink-0 text-pink-300" />
             <span>Download Alisa Beats APK</span>
@@ -103,7 +110,7 @@ export const OpenInAppModal: React.FC<OpenInAppModalProps> = ({ open, track, onC
           <button
             type="button"
             onClick={onClose}
-            className="w-full min-h-[42px] px-4 py-2 rounded-xl text-sm font-medium text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
+            className="ab-ripple-host ab-tactile w-full min-h-[42px] px-4 py-2 rounded-xl text-sm font-medium text-slate-300 hover:text-white hover:bg-white/5"
           >
             Continue in Web Player
           </button>

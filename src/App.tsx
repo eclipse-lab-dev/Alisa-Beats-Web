@@ -38,7 +38,9 @@ import { BrandMark } from './components/BrandMark';
 import { CreatePlaylistModal } from './components/CreatePlaylistModal';
 import { FullPlayerModal } from './components/FullPlayerModal';
 import { OpenInAppModal } from './components/OpenInAppModal';
+import { PlayingEqualizer } from './components/PlayingEqualizer';
 import { SplashOverlay } from './components/SplashOverlay';
+import { TapRippleLayer } from './components/TapRippleLayer';
 import { TrackArtwork } from './components/TrackArtwork';
 import { TrackOptionsModal } from './components/TrackOptionsModal';
 import {
@@ -118,6 +120,18 @@ function getQualityBadgeText(track: Track): string {
     return '320 kbps • Full';
   }
   return '30s Preview';
+}
+
+function dedupeTracksUnique(tracks: Track[]): Track[] {
+  const seen = new Set<string>();
+  const out: Track[] = [];
+  for (const t of tracks) {
+    if (t && t.id && !seen.has(t.id)) {
+      seen.add(t.id);
+      out.push(t);
+    }
+  }
+  return out;
 }
 
 function parseLocalFilename(fileName: string): { title: string; artist: string } {
@@ -216,6 +230,7 @@ export default function App() {
   const [queue, setQueue] = useState<Track[]>(() =>
     initialTrack ? [initialTrack] : []
   );
+  const [currentIndex, setCurrentIndex] = useState<number>(() => (initialTrack ? 0 : -1));
   const [currentTrack, setCurrentTrack] = useState<Track | null>(initialTrack);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -248,6 +263,12 @@ export default function App() {
   isPlayingRef.current = isPlaying;
   const activeTrackIdRef = useRef<string | null>(currentTrack?.id || null);
   activeTrackIdRef.current = currentTrack?.id || null;
+  const queueRef = useRef<Track[]>(queue);
+  queueRef.current = queue;
+  const currentIndexRef = useRef<number>(currentIndex);
+  currentIndexRef.current = currentIndex;
+  const playedIdsRef = useRef<Set<string>>(new Set(initialTrack ? [initialTrack.id] : []));
+  const isFetchingRelatedRef = useRef<boolean>(false);
   const pushedHistoryCountRef = useRef(0);
 
   const showToast = useCallback((msg: string) => {
@@ -315,9 +336,12 @@ export default function App() {
           if (freshPick) {
             setCurrentTrack((prev) => prev || freshPick);
             setDuration((prevDur) => (prevDur > 0 ? prevDur : freshPick.duration));
-            setQueue((prevQueue) =>
-              prevQueue.length > 1 ? prevQueue : sortQueueByVibe(freshPick, heroPool)
-            );
+            setQueue((prevQueue) => {
+              if (prevQueue.length > 1) return prevQueue;
+              const nextQ = dedupeTracksUnique(sortQueueByVibe(freshPick, heroPool));
+              setCurrentIndex(0);
+              return nextQ;
+            });
           }
         }
 
@@ -366,11 +390,12 @@ export default function App() {
           if (fallbackPick) {
             setCurrentTrack((prev) => prev || fallbackPick);
             setDuration((prevDur) => (prevDur > 0 ? prevDur : fallbackPick.duration));
-            setQueue((prevQueue) =>
-              prevQueue.length > 1
-                ? prevQueue
-                : sortQueueByVibe(fallbackPick, effectiveCatalog)
-            );
+            setQueue((prevQueue) => {
+              if (prevQueue.length > 1) return prevQueue;
+              const nextQ = dedupeTracksUnique(sortQueueByVibe(fallbackPick, effectiveCatalog));
+              setCurrentIndex(0);
+              return nextQ;
+            });
           }
         }
       } catch {
@@ -380,7 +405,11 @@ export default function App() {
         setLiveChartTracks(offlineShuffled.slice(0, 7));
         setLiveNewReleases(offlineShuffled);
         setCurrentTrack((prev) => prev || offlineShuffled[0]);
-        setQueue((prev) => (prev.length > 0 ? prev : offlineShuffled));
+        setQueue((prev) => {
+          if (prev.length > 0) return prev;
+          setCurrentIndex(0);
+          return dedupeTracksUnique(offlineShuffled);
+        });
       } finally {
         if (active) setIsHomeLoading(false);
       }
@@ -706,13 +735,14 @@ export default function App() {
     setTopMixes(plan.topMixes);
   }, [tasteProfile, recentPlays, favorites]);
 
-  // Core Play Track Handler:
-  // 1) Immediately loads & plays inside tap handler to satisfy mobile autoplay policies
-  // 2) If track is a 30s iTunes preview/unverified, resolves full-length 320 kbps stream via exact title+artist match
-  // 3) Builds vibe-matched Up Next queue
-  const playTrack = useCallback(
-    (track: Track, customQueue?: Track[]) => {
+  // Internal helper: plays track at targetIndex inside an already-ordered deduplicated queue.
+  // Never re-sorts or re-inserts previously played tracks, preventing any 2-song ping-pong loop.
+  const startPlaybackAt = useCallback(
+    (track: Track, activeQueue: Track[], targetIndex: number) => {
       activeTrackIdRef.current = track.id;
+      playedIdsRef.current.add(track.id);
+      currentIndexRef.current = targetIndex;
+
       const audio = audioRef.current;
       if (audio) {
         audio.src = track.audioUrl || getAmbientFallbackAudioUrl(1);
@@ -724,13 +754,7 @@ export default function App() {
         });
       }
 
-      const basePool =
-        customQueue && customQueue.length > 0
-          ? customQueue
-          : [...catalog, ...liveChartTracks, ...liveNewReleases, ...queue];
-      const vibeQueue = sortQueueByVibe(track, basePool);
-
-      setQueue(vibeQueue);
+      setCurrentIndex(targetIndex);
       setCurrentTrack(track);
       setCurrentTime(0);
       setDuration(track.duration || 210);
@@ -775,17 +799,61 @@ export default function App() {
           .catch(() => undefined);
       }
 
-      // Asynchronously fetch live vibe-matched related songs for seamless Up Next
-      if (track.source !== 'local') {
+      // Append ONLY fresh, unplayed related tracks when queue has <= 2 songs remaining
+      const remaining = activeQueue.length - 1 - targetIndex;
+      if (track.source !== 'local' && remaining <= 2 && !isFetchingRelatedRef.current) {
+        isFetchingRelatedRef.current = true;
         void fetchRelatedVibeTracks(track)
           .then((related) => {
-            if (related.length === 0 || activeTrackIdRef.current !== track.id) return;
-            setQueue((prev) => sortQueueByVibe(track, [...prev, ...related]));
+            if (related.length === 0) return;
+            setQueue((prev) => {
+              const existingIds = new Set(prev.map((item) => item.id));
+              const fresh = related.filter(
+                (item) => !existingIds.has(item.id) && !playedIdsRef.current.has(item.id)
+              );
+              return fresh.length > 0 ? [...prev, ...fresh] : prev;
+            });
           })
-          .catch(() => undefined);
+          .catch(() => undefined)
+          .finally(() => {
+            isFetchingRelatedRef.current = false;
+          });
       }
     },
-    [catalog, liveChartTracks, liveNewReleases, queue, recordRecentPlay]
+    [recordRecentPlay]
+  );
+
+  // Core Play Track Handler when user explicitly taps a track or list:
+  // Builds a clean deduplicated queue and sets explicit currentIndex.
+  const playTrack = useCallback(
+    (track: Track, customQueue?: Track[]) => {
+      let cleanQueue: Track[];
+      let targetIndex = 0;
+
+      if (customQueue && customQueue.length > 0) {
+        cleanQueue = dedupeTracksUnique(customQueue);
+        const foundIdx = cleanQueue.findIndex((t) => t.id === track.id);
+        if (foundIdx >= 0) {
+          targetIndex = foundIdx;
+        } else {
+          cleanQueue = [track, ...cleanQueue];
+          targetIndex = 0;
+        }
+      } else {
+        const basePool = [...catalog, ...liveChartTracks, ...liveNewReleases, ...queueRef.current];
+        const upcoming = sortQueueByVibe(
+          track,
+          basePool.filter((t) => t.id !== track.id && !playedIdsRef.current.has(t.id))
+        );
+        cleanQueue = dedupeTracksUnique([track, ...upcoming]);
+        targetIndex = 0;
+      }
+
+      queueRef.current = cleanQueue;
+      setQueue(cleanQueue);
+      startPlaybackAt(track, cleanQueue, targetIndex);
+    },
+    [catalog, liveChartTracks, liveNewReleases, startPlaybackAt]
   );
 
   const togglePlayPause = useCallback(() => {
@@ -812,22 +880,72 @@ export default function App() {
   }, [isPlaying, currentTrack]);
 
   const handleNext = useCallback(() => {
-    if (queue.length === 0 || !currentTrack) return;
+    const activeQueue = queueRef.current;
+    if (activeQueue.length === 0 || !currentTrack) return;
+
     if (repeat === 'one' && audioRef.current) {
       audioRef.current.currentTime = 0;
       audioRef.current.play().catch(() => undefined);
       return;
     }
-    if (shuffle && queue.length > 1) {
-      const candidates = queue.filter((t) => t.id !== currentTrack.id);
-      const next = candidates[Math.floor(Math.random() * candidates.length)];
-      if (next) playTrack(next, queue);
+
+    const activeIdx =
+      currentIndexRef.current >= 0 &&
+      currentIndexRef.current < activeQueue.length &&
+      activeQueue[currentIndexRef.current]?.id === currentTrack.id
+        ? currentIndexRef.current
+        : activeQueue.findIndex((t) => t.id === currentTrack.id);
+
+    if (shuffle && activeQueue.length > 1) {
+      const unplayedIndices = activeQueue
+        .map((t, idx) => ({ t, idx }))
+        .filter(({ t, idx }) => idx !== activeIdx && !playedIdsRef.current.has(t.id))
+        .map(({ idx }) => idx);
+      const fallbackIndices = activeQueue
+        .map((_, idx) => idx)
+        .filter((idx) => idx !== activeIdx);
+      const pool = unplayedIndices.length > 0 ? unplayedIndices : fallbackIndices;
+      const randomIdx = pool[Math.floor(Math.random() * pool.length)];
+      if (typeof randomIdx === 'number' && activeQueue[randomIdx]) {
+        startPlaybackAt(activeQueue[randomIdx], activeQueue, randomIdx);
+      }
       return;
     }
-    const idx = queue.findIndex((t) => t.id === currentTrack.id);
-    const nextIdx = idx === -1 ? 0 : (idx + 1) % queue.length;
-    playTrack(queue[nextIdx], queue);
-  }, [queue, repeat, shuffle, currentTrack, playTrack]);
+
+    const nextIdx = activeIdx + 1;
+    if (nextIdx < activeQueue.length) {
+      startPlaybackAt(activeQueue[nextIdx], activeQueue, nextIdx);
+      return;
+    }
+
+    if (repeat === 'all') {
+      startPlaybackAt(activeQueue[0], activeQueue, 0);
+      return;
+    }
+
+    // Repeat is 'off' and we reached the end: fetch fresh unplayed vibe tracks on demand
+    if (currentTrack.source !== 'local') {
+      void fetchRelatedVibeTracks(currentTrack)
+        .then((related) => {
+          const existingIds = new Set(queueRef.current.map((item) => item.id));
+          const fresh = related.filter(
+            (item) => !existingIds.has(item.id) && !playedIdsRef.current.has(item.id)
+          );
+          if (fresh.length > 0) {
+            const startIdx = queueRef.current.length;
+            const extended = [...queueRef.current, ...fresh];
+            queueRef.current = extended;
+            setQueue(extended);
+            startPlaybackAt(fresh[0], extended, startIdx);
+          } else {
+            setIsPlaying(false);
+          }
+        })
+        .catch(() => setIsPlaying(false));
+    } else {
+      setIsPlaying(false);
+    }
+  }, [repeat, shuffle, currentTrack, startPlaybackAt]);
 
   const handlePrev = useCallback(() => {
     const audio = audioRef.current;
@@ -836,11 +954,22 @@ export default function App() {
       setCurrentTime(0);
       return;
     }
-    if (queue.length === 0 || !currentTrack) return;
-    const idx = queue.findIndex((t) => t.id === currentTrack.id);
-    const prevIdx = idx <= 0 ? queue.length - 1 : idx - 1;
-    playTrack(queue[prevIdx], queue);
-  }, [queue, currentTrack, playTrack]);
+    const activeQueue = queueRef.current;
+    if (activeQueue.length === 0 || !currentTrack) return;
+
+    const activeIdx =
+      currentIndexRef.current >= 0 &&
+      currentIndexRef.current < activeQueue.length &&
+      activeQueue[currentIndexRef.current]?.id === currentTrack.id
+        ? currentIndexRef.current
+        : activeQueue.findIndex((t) => t.id === currentTrack.id);
+
+    const prevIdx =
+      activeIdx > 0 ? activeIdx - 1 : repeat === 'all' ? activeQueue.length - 1 : 0;
+    if (activeQueue[prevIdx]) {
+      startPlaybackAt(activeQueue[prevIdx], activeQueue, prevIdx);
+    }
+  }, [currentTrack, repeat, startPlaybackAt]);
 
   const handleSeek = useCallback((time: number) => {
     const audio = audioRef.current;
@@ -890,7 +1019,15 @@ export default function App() {
               const seen = new Set(live.map((l) => l.id));
               return [...live, ...prev.filter((p) => !seen.has(p.id))].slice(0, 40);
             });
-            playTrack(live[0], live);
+            const cleanLive = dedupeTracksUnique(live);
+            if (activeTrackIdRef.current === cleanLive[0].id) {
+              queueRef.current = cleanLive;
+              currentIndexRef.current = 0;
+              setQueue(cleanLive);
+              setCurrentIndex(0);
+            } else {
+              playTrack(cleanLive[0], cleanLive);
+            }
           }
         } catch {
           // Keep fallback mix playing
@@ -1289,6 +1426,10 @@ export default function App() {
   const currentPlatformLinks = buildPlatformLinks(
     currentTrack || { title: 'Alisa Beats', artist: '' }
   );
+  const activeNavIndex = navSection === 'overview' ? 0 : navSection === 'explore' ? 1 : 2;
+  const activeViewKey = searchQuery.trim()
+    ? 'search'
+    : `${navSection}-${selectedPlaylistId || 'root'}`;
 
   // Maintenance Screen (Eclipse Core Remote Control)
   if (remoteConfig.maintenance) {
@@ -1311,6 +1452,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen ab-backdrop text-slate-100 flex flex-col">
+      <TapRippleLayer />
       <SplashOverlay visible={showSplash} onFinish={() => setShowSplash(false)} />
 
       {/* Hidden HTML5 Audio Engine & Local File Input */}
@@ -1378,7 +1520,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => openAppDialog(currentTrack)}
-              className="h-9 sm:h-10 px-3 sm:px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs sm:text-sm flex items-center gap-1.5 shadow-[0_0_24px_rgba(249,168,212,0.3)] hover:opacity-95 transition-opacity whitespace-nowrap shrink-0"
+              className="ab-ripple-host ab-tactile h-9 sm:h-10 px-3 sm:px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs sm:text-sm flex items-center gap-1.5 shadow-[0_0_24px_rgba(249,168,212,0.3)] hover:opacity-95 whitespace-nowrap shrink-0"
             >
               <Smartphone className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
               <span>Open in App</span>
@@ -1389,7 +1531,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="hidden md:inline-flex h-10 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-[rgba(244,180,224,0.2)] text-xs sm:text-sm font-medium text-pink-100 items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              className="ab-ripple-host ab-tactile hidden md:inline-flex h-10 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-[rgba(244,180,224,0.2)] text-xs sm:text-sm font-medium text-pink-100 items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Upload className="w-3.5 h-3.5 text-pink-300 shrink-0" />
               <span>Play Local</span>
@@ -1400,7 +1542,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => void installPWA()}
-              className="hidden xl:inline-flex h-10 px-3.5 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-sky-300/30 text-xs font-medium text-sky-200 items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              className="ab-ripple-host ab-tactile hidden xl:inline-flex h-10 px-3.5 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-sky-300/30 text-xs font-medium text-sky-200 items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <span>Install PWA</span>
             </button>
@@ -1409,7 +1551,7 @@ export default function App() {
           <button
             type="button"
             onClick={openAccountDrawerPanel}
-            className="w-10 h-10 rounded-xl overflow-hidden border border-[rgba(244,180,224,0.38)] shadow-[0_0_18px_rgba(249,168,212,0.24)] hover:border-pink-300/75 transition-colors shrink-0 bg-[#131126]"
+            className="ab-ripple-host ab-tactile w-10 h-10 rounded-xl overflow-hidden border border-[rgba(244,180,224,0.38)] shadow-[0_0_18px_rgba(249,168,212,0.24)] hover:border-pink-300/75 shrink-0 bg-[#131126]"
             aria-label="Open account and settings"
             title={displayName}
           >
@@ -1428,8 +1570,16 @@ export default function App() {
         {/* LEFT SIDEBAR (Tablet icon rail -> Desktop 210px) */}
         <aside className="hidden sm:flex flex-col w-[72px] lg:w-[210px] shrink-0 border-r border-[rgba(244,180,224,0.12)] bg-[#0b0918]/75 backdrop-blur-xl py-5 justify-between sticky top-16 h-[calc(100vh-4rem-5.5rem)] overflow-y-auto ab-scrollbar">
           <div className="space-y-6">
-            {/* Primary Navigation */}
-            <nav className="space-y-1 px-2 lg:px-3" aria-label="Primary navigation">
+            {/* Primary Navigation with Elastic Sliding Indicator */}
+            <nav className="relative space-y-1 px-2 lg:px-3" aria-label="Primary navigation">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute left-2 right-2 lg:left-3 lg:right-3 top-0 h-[42px] rounded-xl bg-white/[0.08] transition-transform duration-300 ease-[cubic-bezier(0.22,1.08,0.36,1)]"
+                style={{ transform: `translateY(${activeNavIndex * 46}px)` }}
+              >
+                <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-pink-300 shadow-[0_0_12px_rgba(249,168,212,0.9)]" />
+              </div>
+
               {[
                 { id: 'overview' as NavSection, label: 'Overview', icon: Home },
                 { id: 'explore' as NavSection, label: 'Explore', icon: Compass },
@@ -1442,20 +1592,14 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => navigateToSection(item.id)}
-                    className={`relative w-full min-h-[42px] px-3 rounded-xl flex items-center justify-center lg:justify-start gap-3 text-sm font-medium transition-colors whitespace-nowrap ${
+                    className={`ab-ripple-host ab-tactile relative z-10 w-full min-h-[42px] px-3 rounded-xl flex items-center justify-center lg:justify-start gap-3 text-sm font-medium whitespace-nowrap ${
                       active
-                        ? 'bg-white/[0.08] text-white'
+                        ? 'text-white'
                         : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
                     }`}
                   >
-                    {active && (
-                      <span
-                        className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-pink-300 shadow-[0_0_12px_rgba(249,168,212,0.9)]"
-                        aria-hidden="true"
-                      />
-                    )}
                     <Icon
-                      className={`w-4 h-4 shrink-0 ${active ? 'text-pink-300' : 'text-slate-400'}`}
+                      className={`w-4 h-4 shrink-0 transition-colors ${active ? 'text-pink-300' : 'text-slate-400'}`}
                     />
                     <span className="hidden lg:inline">{item.label}</span>
                   </button>
@@ -1609,10 +1753,10 @@ export default function App() {
         </aside>
 
         {/* CENTER + RIGHT COLUMNS WRAPPER */}
-        <main className="flex-1 min-w-0 px-3.5 sm:px-6 py-5">
+        <main className="flex-1 min-w-0 px-3 sm:px-6 py-3.5 sm:py-5">
           {/* Offline Indicator */}
           {!isOnline && (
-            <div className="mb-4 rounded-2xl ab-glass px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-200 border-amber-300/30">
+            <div className="mb-3 sm:mb-4 rounded-2xl ab-glass px-3.5 sm:px-4 py-2 sm:py-2.5 flex items-center justify-between gap-3 text-xs text-amber-200 border-amber-300/30">
               <span className="flex items-center gap-2">
                 <WifiOff className="w-4 h-4 shrink-0 text-amber-300" />
                 <span>Offline mode active — playing cached catalog and local audio files.</span>
@@ -1622,7 +1766,7 @@ export default function App() {
 
           {/* Eclipse Core Remote Announcement Banner */}
           {remoteConfig.announcement.enabled && !announcementDismissed && (
-            <div className="mb-5 rounded-2xl ab-glass px-4 py-3 flex items-center justify-between gap-4 border-pink-300/30">
+            <div className="mb-4 sm:mb-5 rounded-2xl ab-glass px-3.5 sm:px-4 py-2.5 sm:py-3 flex items-center justify-between gap-4 border-pink-300/30">
               <div className="min-w-0">
                 {remoteConfig.announcement.title && (
                   <p className="text-xs font-semibold text-pink-200 truncate">
@@ -1639,7 +1783,7 @@ export default function App() {
                     href={remoteConfig.announcement.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="px-3 py-1.5 rounded-lg bg-pink-300/20 text-pink-100 text-xs font-medium hover:bg-pink-300/30 whitespace-nowrap"
+                    className="ab-ripple-host ab-tactile px-3 py-1.5 rounded-lg bg-pink-300/20 text-pink-100 text-xs font-medium hover:bg-pink-300/30 whitespace-nowrap"
                   >
                     Learn More
                   </a>
@@ -1647,7 +1791,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setAnnouncementDismissed(true)}
-                  className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                  className="ab-ripple-host ab-tactile w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                   aria-label="Dismiss announcement"
                 >
                   <X className="w-4 h-4" />
@@ -1656,15 +1800,18 @@ export default function App() {
             </div>
           )}
 
-          <div className="flex flex-col xl:flex-row gap-6 items-start">
+          <div className="flex flex-col xl:flex-row gap-5 sm:gap-6 items-start">
             {/* CENTER MAIN COLUMN */}
-            <div className="flex-1 min-w-0 w-full space-y-7">
+            <div
+              key={activeViewKey}
+              className="flex-1 min-w-0 w-full space-y-5 sm:space-y-7 animate-ab-view-enter"
+            >
               {navSection === 'overview' && !searchQuery.trim() && (
                 <>
                   {/* 1. CINEMATIC FEATURED TRACK HERO CARD */}
                   <section
                     aria-label="Featured track"
-                    className="relative overflow-hidden rounded-3xl border border-[rgba(244,180,224,0.22)] bg-[#141029]"
+                    className="relative overflow-hidden rounded-2xl sm:rounded-3xl border border-[rgba(244,180,224,0.22)] bg-[#141029]"
                   >
                     <img
                       src={HERO_BANNER_IMAGE}
@@ -1679,58 +1826,64 @@ export default function App() {
                       }}
                     />
 
-                    {!currentTrack || isHomeLoading && !currentTrack ? (
-                      <div className="relative z-10 p-5 sm:p-7 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
-                        <div className="lg:col-span-7 space-y-4">
-                          <div className="h-3 w-40 rounded bg-white/10 animate-pulse" />
-                          <div className="flex items-center gap-4">
-                            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-white/10 animate-pulse shrink-0" />
+                    {!currentTrack || (isHomeLoading && !currentTrack) ? (
+                      <div className="relative z-10 p-3.5 sm:p-5 lg:p-7 grid grid-cols-1 lg:grid-cols-12 gap-3.5 sm:gap-6 items-center">
+                        <div className="lg:col-span-7 space-y-3 sm:space-y-4">
+                          <div className="h-3 w-36 rounded bg-white/10 animate-pulse" />
+                          <div className="flex items-center gap-3 sm:gap-4">
+                            <div className="w-14 h-14 sm:w-20 sm:h-20 rounded-xl sm:rounded-2xl bg-white/10 animate-pulse shrink-0" />
                             <div className="space-y-2 flex-1">
-                              <div className="h-7 w-3/5 rounded bg-white/10 animate-pulse" />
-                              <div className="h-4 w-2/5 rounded bg-white/10 animate-pulse" />
+                              <div className="h-6 sm:h-7 w-3/5 rounded bg-white/10 animate-pulse" />
+                              <div className="h-3.5 sm:h-4 w-2/5 rounded bg-white/10 animate-pulse" />
                             </div>
                           </div>
-                          <div className="flex gap-2.5 pt-1">
-                            <div className="h-11 w-32 rounded-full bg-white/10 animate-pulse" />
-                            <div className="h-11 w-11 rounded-full bg-white/10 animate-pulse" />
-                            <div className="h-11 w-28 rounded-full bg-white/10 animate-pulse" />
+                          <div className="flex items-center gap-1.5 sm:gap-2.5 flex-nowrap pt-0.5">
+                            <div className="h-9 sm:h-11 w-24 sm:w-32 rounded-full bg-white/10 animate-pulse" />
+                            <div className="h-9 sm:h-11 w-9 sm:w-11 rounded-full bg-white/10 animate-pulse" />
+                            <div className="h-9 sm:h-11 w-24 sm:w-28 rounded-full bg-white/10 animate-pulse" />
+                            <div className="h-9 sm:h-11 w-9 sm:w-11 rounded-full bg-white/10 animate-pulse" />
                           </div>
                         </div>
-                        <div className="lg:col-span-5 rounded-2xl bg-black/35 border border-white/10 p-4 min-h-[168px] space-y-3">
+                        <div className="lg:col-span-5 rounded-2xl bg-black/35 border border-white/10 p-3.5 sm:p-4 min-h-[136px] sm:min-h-[168px] space-y-3">
                           <div className="h-3 w-24 rounded bg-white/10 animate-pulse" />
                           <div className="h-4 w-4/5 rounded bg-white/10 animate-pulse" />
                           <div className="h-4 w-3/5 rounded bg-white/10 animate-pulse" />
                         </div>
                       </div>
                     ) : (
-                      <div className="relative z-10 p-5 sm:p-7 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+                      <div className="relative z-10 p-3.5 sm:p-5 lg:p-7 grid grid-cols-1 lg:grid-cols-12 gap-3.5 sm:gap-6 items-center">
                         {/* Left Hero Info & Actions */}
-                        <div className="lg:col-span-7 min-w-0 space-y-4">
-                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold tracking-[0.14em] text-pink-200/90">
+                        <div className="lg:col-span-7 min-w-0 space-y-3 sm:space-y-4">
+                          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-[10px] sm:text-[11px] font-semibold tracking-[0.14em] text-pink-200/90">
                             <span>FEATURED TRACK</span>
                             <span aria-hidden="true">·</span>
                             <span>{getQualityBadgeText(currentTrack)}</span>
                           </div>
 
-                          <div className="flex items-center gap-4 min-w-0">
-                            <TrackArtwork
-                              src={currentTrack.artwork}
-                              fallbackSrc={currentTrack.fallbackArtwork}
-                              alt={currentTrack.title}
-                              className="w-16 h-16 sm:w-20 sm:h-20 shadow-[0_12px_30px_rgba(0,0,0,0.45)]"
-                              roundedClass="rounded-2xl"
-                            />
+                          <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+                            <div
+                              key={currentTrack.id}
+                              className="animate-ab-art-crossfade shrink-0"
+                            >
+                              <TrackArtwork
+                                src={currentTrack.artwork}
+                                fallbackSrc={currentTrack.fallbackArtwork}
+                                alt={currentTrack.title}
+                                className="w-14 h-14 sm:w-20 sm:h-20 shadow-[0_12px_30px_rgba(0,0,0,0.45)]"
+                                roundedClass="rounded-xl sm:rounded-2xl"
+                              />
+                            </div>
                             <div className="min-w-0 flex-1">
-                              <h1 className="font-display text-2xl sm:text-3xl font-bold text-white truncate">
+                              <h1 className="font-display text-lg sm:text-2xl lg:text-3xl font-bold text-white truncate">
                                 {currentTrack.title}
                               </h1>
-                              <p className="text-sm sm:text-base text-slate-300 truncate mt-0.5">
+                              <p className="text-xs sm:text-sm lg:text-base text-slate-300 truncate mt-0.5">
                                 {currentTrack.artist}
                               </p>
                             </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                          <div className="flex items-center gap-1.5 sm:gap-2.5 flex-nowrap pt-0.5">
                             <button
                               type="button"
                               onClick={() => {
@@ -1740,16 +1893,20 @@ export default function App() {
                                   playTrack(currentTrack);
                                 }
                               }}
-                              className="h-11 px-5 rounded-full ab-accent-gradient text-[#090814] font-semibold text-sm flex items-center gap-2 shadow-[0_8px_28px_rgba(249,168,212,0.34)] hover:opacity-95 transition-opacity whitespace-nowrap"
+                              className={`ab-ripple-host ab-tactile h-9 sm:h-11 px-3.5 sm:px-5 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs sm:text-sm flex items-center gap-1.5 sm:gap-2 hover:opacity-95 whitespace-nowrap shrink-0 ${
+                                isPlaying
+                                  ? 'ab-play-halo'
+                                  : 'shadow-[0_8px_24px_rgba(249,168,212,0.34)]'
+                              }`}
                             >
                               {isPlaying ? (
                                 <>
-                                  <Pause className="w-4 h-4 fill-current" />
+                                  <Pause className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-current shrink-0" />
                                   <span>Pause</span>
                                 </>
                               ) : (
                                 <>
-                                  <Play className="w-4 h-4 fill-current" />
+                                  <Play className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-current shrink-0" />
                                   <span>Play Now</span>
                                 </>
                               )}
@@ -1758,13 +1915,13 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => toggleFavorite(currentTrack)}
-                              className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] flex items-center justify-center transition-colors"
+                              className="ab-ripple-host ab-tactile w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] flex items-center justify-center shrink-0"
                               aria-label="Favorite featured track"
                             >
                               <Heart
-                                className={`w-4 h-4 ${
+                                className={`w-4 h-4 transition-transform duration-200 ${
                                   favoriteIds.has(currentTrack.id)
-                                    ? 'fill-pink-300 text-pink-300'
+                                    ? 'fill-pink-300 text-pink-300 scale-110'
                                     : 'text-slate-200'
                                 }`}
                               />
@@ -1773,16 +1930,16 @@ export default function App() {
                             <button
                               type="button"
                               onClick={openFullPlayerModal}
-                              className="h-11 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              className="ab-ripple-host ab-tactile h-9 sm:h-11 px-3 sm:px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 whitespace-nowrap shrink-0"
                             >
-                              <Maximize2 className="w-3.5 h-3.5 text-sky-200" />
+                              <Maximize2 className="w-3.5 h-3.5 text-sky-200 shrink-0" />
                               <span>Full Player</span>
                             </button>
 
                             <button
                               type="button"
                               onClick={() => openOptionsModal(currentTrack)}
-                              className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] flex items-center justify-center text-slate-200 transition-colors"
+                              className="ab-ripple-host ab-tactile w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] flex items-center justify-center text-slate-200 shrink-0"
                               aria-label="Featured track options"
                             >
                               <MoreVertical className="w-4 h-4" />
@@ -1792,8 +1949,8 @@ export default function App() {
 
                         {/* Right Hero: Live 3-Line Synced Lyrics + Scrubber */}
                         {remoteConfig.features.lyrics_enabled && (
-                          <div className="lg:col-span-5 rounded-2xl bg-black/35 backdrop-blur-md border border-[rgba(244,180,224,0.18)] p-4 flex flex-col justify-between min-h-[168px]">
-                            <div className="flex items-center justify-between text-[11px] font-medium text-pink-200/80 mb-2">
+                          <div className="lg:col-span-5 rounded-2xl bg-black/35 backdrop-blur-md border border-[rgba(244,180,224,0.18)] p-3 sm:p-4 flex flex-col justify-between min-h-[132px] sm:min-h-[168px]">
+                            <div className="flex items-center justify-between text-[11px] font-medium text-pink-200/80 mb-1.5 sm:mb-2">
                               <span>Synced Lyrics</span>
                               <button
                                 type="button"
@@ -1804,11 +1961,11 @@ export default function App() {
                               </button>
                             </div>
 
-                            <div className="space-y-1.5 my-auto py-1">
+                            <div className="space-y-1 sm:space-y-1.5 my-auto py-0.5 sm:py-1">
                               {lyricsLoading ? (
                                 <div className="space-y-2">
-                                  <div className="h-4 w-4/5 rounded bg-white/10 animate-pulse" />
-                                  <div className="h-4 w-3/5 rounded bg-white/10 animate-pulse" />
+                                  <div className="h-3.5 sm:h-4 w-4/5 rounded bg-white/10 animate-pulse" />
+                                  <div className="h-3.5 sm:h-4 w-3/5 rounded bg-white/10 animate-pulse" />
                                 </div>
                               ) : (
                                 heroLyricTriplet.map((line, i) => (
@@ -1816,7 +1973,7 @@ export default function App() {
                                     key={`${line.time}-${i}`}
                                     type="button"
                                     onClick={() => handleSeek(line.time)}
-                                    className={`block w-full text-left text-sm truncate transition-colors ${
+                                    className={`block w-full text-left text-xs sm:text-sm truncate transition-all duration-200 ${
                                       line.isCurrent
                                         ? 'font-semibold text-white'
                                         : 'text-slate-400 hover:text-slate-200'
@@ -1829,11 +1986,11 @@ export default function App() {
                             </div>
 
                             {/* Interactive Hero Scrubber */}
-                            <div className="pt-3 mt-2 border-t border-white/10">
+                            <div className="pt-2.5 sm:pt-3 mt-1.5 sm:mt-2 border-t border-white/10">
                               <div className="relative h-4 flex items-center">
                                 <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
                                   <div
-                                    className="h-full ab-accent-gradient rounded-full"
+                                    className="h-full ab-accent-gradient rounded-full transition-[width] duration-150 ease-linear"
                                     style={{ width: `${progressPct}%` }}
                                   />
                                 </div>
@@ -1861,19 +2018,21 @@ export default function App() {
 
                   {/* 2. GOOD EVENING (2x3 QUICK MIX CARDS + SHUFFLE ALL) */}
                   <section aria-label="Good evening mixes">
-                    <div className="flex items-center justify-between gap-3 mb-4">
-                      <h2 className="font-display text-xl font-bold text-white">Good evening</h2>
+                    <div className="flex items-center justify-between gap-3 mb-2.5 sm:mb-4">
+                      <h2 className="font-display text-sm sm:text-xl font-extrabold text-white">
+                        Good evening
+                      </h2>
                       <button
                         type="button"
                         onClick={handleShuffleAll}
-                        className="h-9 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[rgba(244,180,224,0.2)] text-xs font-semibold text-pink-100 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        className="ab-ripple-host ab-tactile h-8 sm:h-9 px-3 sm:px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[rgba(244,180,224,0.2)] text-[11px] sm:text-xs font-semibold text-pink-100 flex items-center gap-1.5 whitespace-nowrap"
                       >
-                        <Shuffle className="w-3.5 h-3.5 text-pink-300" />
+                        <Shuffle className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-pink-300" />
                         <span>Shuffle All</span>
                       </button>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 sm:gap-3">
                       {quickMixes.map((mix) => (
                         <div
                           key={mix.id}
@@ -1886,25 +2045,27 @@ export default function App() {
                               void handlePlayMix(mix);
                             }
                           }}
-                          className="group ab-glass hover:bg-white/[0.08] rounded-2xl p-2.5 flex items-center justify-between gap-3 cursor-pointer transition-colors"
+                          className="ab-ripple-host ab-tactile group ab-glass hover:bg-white/[0.08] rounded-xl sm:rounded-2xl p-2 sm:p-2.5 flex items-center justify-between gap-2.5 sm:gap-3 cursor-pointer"
                         >
-                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
                             <TrackArtwork
                               src={mix.artwork}
                               alt={mix.title}
-                              className="w-12 h-12"
-                              roundedClass="rounded-xl"
+                              className="w-10 h-10 sm:w-12 sm:h-12"
+                              roundedClass="rounded-lg sm:rounded-xl"
                             />
                             <div className="min-w-0 flex-1">
-                              <p className="text-sm font-semibold text-white truncate">
+                              <p className="text-[13px] sm:text-sm font-semibold text-white truncate">
                                 {mix.title}
                               </p>
-                              <p className="text-xs text-slate-400 truncate">{mix.subtitle}</p>
+                              <p className="text-[11px] sm:text-xs text-slate-400 truncate">
+                                {mix.subtitle}
+                              </p>
                             </div>
                           </div>
 
-                          <span className="w-9 h-9 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center shrink-0 shadow-md group-hover:scale-105 transition-transform">
-                            <Play className="w-4 h-4 fill-current ml-0.5" />
+                          <span className="w-8 h-8 sm:w-9 sm:h-9 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center shrink-0 shadow-md group-hover:scale-105 transition-transform">
+                            <Play className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-current ml-0.5" />
                           </span>
                         </div>
                       ))}
@@ -1913,28 +2074,34 @@ export default function App() {
 
                   {/* 3. YOUR TOP MIXES (4-COLUMN SQUARE ARTWORK CARDS) */}
                   <section aria-label="Your top mixes">
-                    <h2 className="font-display text-xl font-bold text-white mb-4">Your top mixes</h2>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 sm:gap-4">
+                    <h2 className="font-display text-sm sm:text-xl font-extrabold text-white mb-2.5 sm:mb-4">
+                      Your top mixes
+                    </h2>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
                       {topMixes.map((mix) => (
                         <button
                           key={mix.id}
                           type="button"
                           onClick={() => void handlePlayMix(mix)}
-                          className="group text-left ab-glass hover:bg-white/[0.08] rounded-2xl p-3 transition-colors"
+                          className="ab-ripple-host ab-tactile group text-left ab-glass hover:bg-white/[0.08] rounded-xl sm:rounded-2xl p-2 sm:p-3"
                         >
-                          <div className="relative aspect-square w-full overflow-hidden rounded-xl mb-3">
+                          <div className="relative aspect-square w-full overflow-hidden rounded-lg sm:rounded-xl mb-2 sm:mb-3">
                             <TrackArtwork
                               src={mix.artwork}
                               alt={mix.title}
                               className="w-full h-full"
-                              roundedClass="rounded-xl"
+                              roundedClass="rounded-lg sm:rounded-xl"
                             />
-                            <span className="absolute right-2.5 bottom-2.5 w-10 h-10 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center shadow-lg opacity-95 group-hover:scale-105 transition-transform">
-                              <Play className="w-4 h-4 fill-current ml-0.5" />
+                            <span className="absolute right-2 bottom-2 sm:right-2.5 sm:bottom-2.5 w-8 h-8 sm:w-10 sm:h-10 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center shadow-lg opacity-95 group-hover:scale-105 transition-transform">
+                              <Play className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-current ml-0.5" />
                             </span>
                           </div>
-                          <p className="text-sm font-semibold text-white truncate">{mix.title}</p>
-                          <p className="text-xs text-slate-400 truncate mt-0.5">{mix.subtitle}</p>
+                          <p className="text-[13px] sm:text-sm font-semibold text-white truncate">
+                            {mix.title}
+                          </p>
+                          <p className="text-[11px] sm:text-xs text-slate-400 truncate mt-0.5">
+                            {mix.subtitle}
+                          </p>
                         </button>
                       ))}
                     </div>
@@ -1942,34 +2109,48 @@ export default function App() {
 
                   {/* 4. NEW RELEASES (HORIZONTAL CIRCULAR COVER ART STRIP) */}
                   <section aria-label="New Releases">
-                    <h2 className="font-display text-xl font-bold text-white mb-4">New Releases</h2>
-                    <div className="flex items-start gap-4 overflow-x-auto ab-scrollbar pb-2">
-                      {newReleaseTracks.map((track) => (
-                        <div
-                          key={track.id}
-                          className="w-24 sm:w-28 shrink-0 flex flex-col items-center text-center group"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => playTrack(track, newReleaseTracks)}
-                            className="relative w-20 h-20 sm:w-24 sm:h-24 rounded-full p-0.5 bg-gradient-to-tr from-pink-300/45 via-purple-400/35 to-sky-300/45 hover:scale-105 transition-transform"
+                    <h2 className="font-display text-sm sm:text-xl font-extrabold text-white mb-2.5 sm:mb-4">
+                      New Releases
+                    </h2>
+                    <div className="flex items-start gap-3 sm:gap-4 overflow-x-auto ab-scrollbar pb-2">
+                      {newReleaseTracks.map((track) => {
+                        const active = currentTrack?.id === track.id;
+                        return (
+                          <div
+                            key={track.id}
+                            className="w-20 sm:w-28 shrink-0 flex flex-col items-center text-center group"
                           >
-                            <TrackArtwork
-                              src={track.artwork}
-                              fallbackSrc={track.fallbackArtwork}
-                              alt={track.title}
-                              className="w-full h-full"
-                              roundedClass="rounded-full"
-                            />
-                          </button>
-                          <p className="mt-2 w-full text-xs font-semibold text-white truncate">
-                            {track.title}
-                          </p>
-                          <p className="w-full text-[11px] text-slate-400 truncate">
-                            {track.artist}
-                          </p>
-                        </div>
-                      ))}
+                            <button
+                              type="button"
+                              onClick={() => playTrack(track, newReleaseTracks)}
+                              className={`ab-ripple-host ab-tactile relative w-16 h-16 sm:w-24 sm:h-24 rounded-full p-0.5 bg-gradient-to-tr from-pink-300/45 via-purple-400/35 to-sky-300/45 hover:scale-105 ${
+                                active ? 'ring-2 ring-pink-300/70' : ''
+                              }`}
+                            >
+                              <div className="relative w-full h-full rounded-full overflow-hidden">
+                                <TrackArtwork
+                                  src={track.artwork}
+                                  fallbackSrc={track.fallbackArtwork}
+                                  alt={track.title}
+                                  className="w-full h-full"
+                                  roundedClass="rounded-full"
+                                />
+                                {active && <PlayingEqualizer isPlaying={isPlaying} />}
+                              </div>
+                            </button>
+                            <p
+                              className={`mt-1.5 sm:mt-2 w-full text-[11px] sm:text-xs font-semibold truncate ${
+                                active ? 'text-pink-200' : 'text-white'
+                              }`}
+                            >
+                              {track.title}
+                            </p>
+                            <p className="w-full text-[10px] sm:text-[11px] text-slate-400 truncate">
+                              {track.artist}
+                            </p>
+                          </div>
+                        );
+                      })}
                     </div>
                   </section>
                 </>
@@ -1977,10 +2158,10 @@ export default function App() {
 
               {/* EXPLORE / LIVE SEARCH VIEW */}
               {(navSection === 'explore' || Boolean(searchQuery.trim())) && (
-                <section aria-label="Explore and search music" className="space-y-5">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <section aria-label="Explore and search music" className="space-y-4 sm:space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
                     <div>
-                      <h1 className="font-display text-2xl font-bold text-white">
+                      <h1 className="font-display text-xl sm:text-2xl font-extrabold text-white">
                         {searchQuery.trim() ? `Results for "${searchQuery.trim()}"` : 'Explore Music'}
                       </h1>
                       <p className="text-xs text-slate-400 mt-0.5">
@@ -1998,7 +2179,7 @@ export default function App() {
                       onChange={(e) => setSearchQuery(e.target.value)}
                       placeholder="Search music, artist, albums..."
                       aria-label="Search music, artist, albums"
-                      className="w-full h-11 pl-10 pr-10 rounded-2xl bg-white/[0.06] border border-[rgba(244,180,224,0.22)] text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-pink-300/60"
+                      className="w-full h-10 pl-10 pr-10 rounded-xl bg-white/[0.06] border border-[rgba(244,180,224,0.22)] text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-pink-300/60"
                     />
                     {searchQuery && (
                       <button
@@ -2013,13 +2194,13 @@ export default function App() {
                   </div>
 
                   {/* Neutral -> Auto-Personalized Taste Discovery Chips */}
-                  <div className="flex items-center gap-2 overflow-x-auto ab-scrollbar pb-1">
+                  <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto ab-scrollbar pb-1">
                     {exploreChips.map((term) => (
                       <button
                         key={term}
                         type="button"
                         onClick={() => setSearchQuery(term)}
-                        className={`px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
+                        className={`ab-ripple-host ab-tactile px-3 sm:px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap ${
                           searchQuery.toLowerCase() === term.toLowerCase()
                             ? 'ab-accent-gradient text-[#090814] font-semibold'
                             : 'bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-slate-200'
@@ -2032,16 +2213,16 @@ export default function App() {
 
                   {/* Results List */}
                   {isSearching ? (
-                    <div className="space-y-2.5">
+                    <div className="space-y-2">
                       {Array.from({ length: 6 }).map((_, i) => (
                         <div
                           key={i}
-                          className="h-16 rounded-2xl bg-white/[0.04] border border-white/10 animate-pulse"
+                          className="h-14 sm:h-16 rounded-xl sm:rounded-2xl bg-white/[0.04] border border-white/10 animate-pulse"
                         />
                       ))}
                     </div>
                   ) : searchError && searchResults.length === 0 ? (
-                    <div className="rounded-2xl ab-glass p-8 text-center">
+                    <div className="rounded-2xl ab-glass p-6 sm:p-8 text-center">
                       <Music2 className="w-8 h-8 text-pink-300 mx-auto mb-2" />
                       <p className="text-sm text-slate-300">{searchError}</p>
                     </div>
@@ -2052,8 +2233,10 @@ export default function App() {
                         return (
                           <div
                             key={track.id}
-                            className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
-                              active ? 'bg-pink-400/10' : ''
+                            className={`flex items-center justify-between gap-2 sm:gap-3 px-3 py-2 sm:px-4 sm:py-3 border transition-colors ${
+                              active
+                                ? 'border-pink-300/45 bg-pink-400/12'
+                                : 'border-transparent hover:bg-white/[0.05]'
                             }`}
                           >
                             <button
@@ -2061,40 +2244,43 @@ export default function App() {
                               onClick={() =>
                                 playTrack(track, searchQuery.trim() ? searchResults : catalog)
                               }
-                              className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                              className="ab-ripple-host ab-tactile flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 text-left rounded-xl py-0.5 pr-1"
                             >
-                              <span className="w-5 text-xs font-mono-tabular text-slate-400 shrink-0 text-right">
+                              <span className="w-4 sm:w-5 text-[11px] sm:text-xs font-mono-tabular text-slate-400 shrink-0 text-right">
                                 {idx + 1}
                               </span>
-                              <TrackArtwork
-                                src={track.artwork}
-                                fallbackSrc={track.fallbackArtwork}
-                                alt={track.title}
-                                className="w-11 h-11"
-                                roundedClass="rounded-xl"
-                              />
+                              <div className="relative shrink-0 rounded-lg sm:rounded-xl overflow-hidden">
+                                <TrackArtwork
+                                  src={track.artwork}
+                                  fallbackSrc={track.fallbackArtwork}
+                                  alt={track.title}
+                                  className="w-10 h-10 sm:w-11 sm:h-11"
+                                  roundedClass="rounded-lg sm:rounded-xl"
+                                />
+                                {active && <PlayingEqualizer isPlaying={isPlaying} compact />}
+                              </div>
                               <div className="min-w-0 flex-1">
                                 <p
-                                  className={`text-sm font-semibold truncate ${
+                                  className={`text-[13px] sm:text-sm font-semibold truncate ${
                                     active ? 'text-pink-200' : 'text-white'
                                   }`}
                                 >
                                   {track.title}
                                 </p>
-                                <p className="text-xs text-slate-400 truncate">
+                                <p className="text-[11px] sm:text-xs text-slate-400 truncate">
                                   {track.artist} · {getQualityBadgeText(track)}
                                 </p>
                               </div>
                             </button>
 
-                            <div className="flex items-center gap-1 shrink-0">
+                            <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
                               <span className="hidden sm:inline text-xs font-mono-tabular text-slate-400 mr-2">
                                 {formatDuration(track.duration)}
                               </span>
                               <button
                                 type="button"
                                 onClick={() => toggleFavorite(track)}
-                                className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-white/10"
+                                className="ab-ripple-host ab-tactile w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center hover:bg-white/10"
                                 aria-label="Favorite track"
                               >
                                 <Heart
@@ -2108,7 +2294,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => openOptionsModal(track)}
-                                className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                                className="ab-ripple-host ab-tactile w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                                 aria-label="Track options"
                               >
                                 <MoreVertical className="w-4 h-4" />
@@ -2124,33 +2310,33 @@ export default function App() {
 
               {/* MY LIBRARY VIEW (4 Tabs: Playlists, Liked, History, Local + Playlist Detail) */}
               {navSection === 'library' && !searchQuery.trim() && (
-                <section aria-label="My Library" className="space-y-5">
+                <section aria-label="My Library" className="space-y-4 sm:space-y-5">
                   {selectedPlaylist ? (
                     /* PLAYLIST DETAIL VIEW */
-                    <div className="space-y-5">
+                    <div className="space-y-4 sm:space-y-5">
                       <button
                         type="button"
                         onClick={() => closeOverlayCleanly(() => setSelectedPlaylistId(null))}
-                        className="inline-flex items-center gap-2 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+                        className="ab-ripple-host ab-tactile inline-flex items-center gap-2 text-xs font-medium text-slate-300 hover:text-white px-2 py-1 rounded-lg"
                       >
                         <ArrowLeft className="w-4 h-4" />
                         <span>Back to Playlists</span>
                       </button>
 
-                      <div className="rounded-3xl ab-glass p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                        <div className="flex items-center gap-4 min-w-0">
+                      <div className="rounded-2xl sm:rounded-3xl ab-glass p-3.5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 sm:gap-4">
+                        <div className="flex items-center gap-3 sm:gap-4 min-w-0">
                           <TrackArtwork
                             src={selectedPlaylist.tracks[0]?.artwork || ARTWORK_ASSETS.midnight}
                             fallbackSrc={ARTWORK_ASSETS.midnight}
                             alt={selectedPlaylist.name}
-                            className="w-20 h-20 shadow-lg"
-                            roundedClass="rounded-2xl"
+                            className="w-14 h-14 sm:w-20 sm:h-20 shadow-lg"
+                            roundedClass="rounded-xl sm:rounded-2xl"
                           />
                           <div className="min-w-0">
-                            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-pink-200/85">
+                            <p className="text-[10px] sm:text-[11px] font-semibold uppercase tracking-[0.14em] text-pink-200/85">
                               Custom Playlist
                             </p>
-                            <h1 className="font-display text-2xl font-bold text-white truncate">
+                            <h1 className="font-display text-xl sm:text-2xl font-extrabold text-white truncate">
                               {selectedPlaylist.name}
                             </h1>
                             <p className="text-xs text-slate-400 truncate mt-0.5">
@@ -2172,7 +2358,7 @@ export default function App() {
                                 playTrack(selectedPlaylist.tracks[0], selectedPlaylist.tracks);
                               }
                             }}
-                            className="h-10 px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs flex items-center gap-1.5 disabled:opacity-40"
+                            className="ab-ripple-host ab-tactile h-9 sm:h-10 px-3.5 sm:px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs flex items-center gap-1.5 disabled:opacity-40"
                           >
                             <Play className="w-3.5 h-3.5 fill-current" />
                             <span>Play All</span>
@@ -2189,7 +2375,7 @@ export default function App() {
                                 playTrack(shuffled[0], shuffled);
                               }
                             }}
-                            className="h-10 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-40"
+                            className="ab-ripple-host ab-tactile h-9 sm:h-10 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-40"
                           >
                             <Shuffle className="w-3.5 h-3.5 text-pink-300" />
                             <span>Shuffle</span>
@@ -2197,7 +2383,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => handleDeletePlaylist(selectedPlaylist.id)}
-                            className="h-10 px-3.5 rounded-full bg-rose-500/10 hover:bg-rose-500/20 border border-rose-400/30 text-xs font-medium text-rose-200 flex items-center gap-1.5"
+                            className="ab-ripple-host ab-tactile h-9 sm:h-10 px-3.5 rounded-full bg-rose-500/10 hover:bg-rose-500/20 border border-rose-400/30 text-xs font-medium text-rose-200 flex items-center gap-1.5"
                             aria-label="Delete playlist"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -2207,7 +2393,7 @@ export default function App() {
                       </div>
 
                       {selectedPlaylist.tracks.length === 0 ? (
-                        <div className="rounded-2xl ab-glass p-8 text-center space-y-2">
+                        <div className="rounded-2xl ab-glass p-6 sm:p-8 text-center space-y-2">
                           <ListMusic className="w-8 h-8 text-pink-300 mx-auto" />
                           <p className="text-sm text-slate-300">
                             This playlist is empty. Tap the 3-dot (⋮) menu on any track to add
@@ -2221,37 +2407,42 @@ export default function App() {
                             return (
                               <div
                                 key={track.id}
-                                className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
-                                  active ? 'bg-pink-400/10' : ''
+                                className={`flex items-center justify-between gap-2 sm:gap-3 px-3 py-2 sm:px-4 sm:py-3 border transition-colors ${
+                                  active
+                                    ? 'border-pink-300/45 bg-pink-400/12'
+                                    : 'border-transparent hover:bg-white/[0.05]'
                                 }`}
                               >
                                 <button
                                   type="button"
                                   onClick={() => playTrack(track, selectedPlaylist.tracks)}
-                                  className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                                  className="ab-ripple-host ab-tactile flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 text-left rounded-xl py-0.5 pr-1"
                                 >
-                                  <TrackArtwork
-                                    src={track.artwork}
-                                    fallbackSrc={track.fallbackArtwork}
-                                    alt={track.title}
-                                    className="w-11 h-11"
-                                    roundedClass="rounded-xl"
-                                  />
+                                  <div className="relative shrink-0 rounded-lg sm:rounded-xl overflow-hidden">
+                                    <TrackArtwork
+                                      src={track.artwork}
+                                      fallbackSrc={track.fallbackArtwork}
+                                      alt={track.title}
+                                      className="w-10 h-10 sm:w-11 sm:h-11"
+                                      roundedClass="rounded-lg sm:rounded-xl"
+                                    />
+                                    {active && <PlayingEqualizer isPlaying={isPlaying} compact />}
+                                  </div>
                                   <div className="min-w-0 flex-1">
                                     <p
-                                      className={`text-sm font-semibold truncate ${
+                                      className={`text-[13px] sm:text-sm font-semibold truncate ${
                                         active ? 'text-pink-200' : 'text-white'
                                       }`}
                                     >
                                       {track.title}
                                     </p>
-                                    <p className="text-xs text-slate-400 truncate">
+                                    <p className="text-[11px] sm:text-xs text-slate-400 truncate">
                                       {track.artist} · {getQualityBadgeText(track)}
                                     </p>
                                   </div>
                                 </button>
 
-                                <div className="flex items-center gap-1 shrink-0">
+                                <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
                                   <span className="hidden sm:inline text-xs font-mono-tabular text-slate-400 mr-1">
                                     {formatDuration(track.duration)}
                                   </span>
@@ -2260,7 +2451,7 @@ export default function App() {
                                     onClick={() =>
                                       handleToggleTrackInPlaylist(selectedPlaylist.id, track)
                                     }
-                                    className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-rose-300 hover:bg-white/10"
+                                    className="ab-ripple-host ab-tactile w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-rose-300 hover:bg-white/10"
                                     aria-label={`Remove ${track.title} from playlist`}
                                     title="Remove from playlist"
                                   >
@@ -2269,7 +2460,7 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => openOptionsModal(track)}
-                                    className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                                    className="ab-ripple-host ab-tactile w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                                     aria-label="Track options"
                                   >
                                     <MoreVertical className="w-4 h-4" />
@@ -2284,9 +2475,11 @@ export default function App() {
                   ) : (
                     /* LIBRARY 4-TAB VIEW */
                     <>
-                      <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
                         <div>
-                          <h1 className="font-display text-2xl font-bold text-white">My Library</h1>
+                          <h1 className="font-display text-xl sm:text-2xl font-extrabold text-white">
+                            My Library
+                          </h1>
                           <p className="text-xs text-slate-400 mt-0.5">
                             Playlists, liked tracks, chronological history, and local audio files
                           </p>
@@ -2297,7 +2490,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => openCreatePlaylistModal(null)}
-                              className="h-10 px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs sm:text-sm flex items-center gap-2 whitespace-nowrap"
+                              className="ab-ripple-host ab-tactile h-9 sm:h-10 px-3.5 sm:px-4 rounded-full ab-accent-gradient text-[#090814] font-semibold text-xs sm:text-sm flex items-center gap-1.5 sm:gap-2 whitespace-nowrap"
                             >
                               <ListPlus className="w-4 h-4" />
                               <span>New Playlist</span>
@@ -2347,7 +2540,7 @@ export default function App() {
                             key={tab.id}
                             type="button"
                             onClick={() => setLibraryTab(tab.id)}
-                            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                            className={`ab-ripple-host ab-tactile px-3 sm:px-3.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap ${
                               libraryTab === tab.id
                                 ? 'ab-accent-gradient text-[#090814] font-semibold'
                                 : 'text-slate-300 hover:text-white'
@@ -2361,7 +2554,7 @@ export default function App() {
                       {/* TAB 1: PLAYLISTS */}
                       {libraryTab === 'playlists' && (
                         userPlaylists.length === 0 ? (
-                          <div className="rounded-2xl ab-glass p-8 text-center space-y-3">
+                          <div className="rounded-2xl ab-glass p-6 sm:p-8 text-center space-y-3">
                             <ListMusic className="w-8 h-8 text-pink-300 mx-auto" />
                             <p className="text-sm text-slate-300">
                               No custom playlists yet. Create one to organize your favorite tracks.
@@ -2369,14 +2562,14 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => openCreatePlaylistModal(null)}
-                              className="h-10 px-4 rounded-full ab-accent-gradient text-[#090814] text-xs font-semibold inline-flex items-center gap-2"
+                              className="ab-ripple-host ab-tactile h-10 px-4 rounded-full ab-accent-gradient text-[#090814] text-xs font-semibold inline-flex items-center gap-2"
                             >
                               <ListPlus className="w-4 h-4" />
                               <span>Create New Playlist</span>
                             </button>
                           </div>
                         ) : (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3.5">
                             {userPlaylists.map((pl) => (
                               <div
                                 key={pl.id}
@@ -2389,28 +2582,28 @@ export default function App() {
                                     openPlaylistDetail(pl.id);
                                   }
                                 }}
-                                className="group ab-glass hover:bg-white/[0.08] rounded-2xl p-3 flex items-center justify-between gap-3 cursor-pointer transition-colors"
+                                className="ab-ripple-host ab-tactile group ab-glass hover:bg-white/[0.08] rounded-xl sm:rounded-2xl p-2.5 sm:p-3 flex items-center justify-between gap-2.5 sm:gap-3 cursor-pointer"
                               >
-                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
                                   <TrackArtwork
                                     src={pl.tracks[0]?.artwork || ARTWORK_ASSETS.midnight}
                                     fallbackSrc={ARTWORK_ASSETS.midnight}
                                     alt={pl.name}
-                                    className="w-14 h-14"
-                                    roundedClass="rounded-xl"
+                                    className="w-11 h-11 sm:w-14 sm:h-14"
+                                    roundedClass="rounded-lg sm:rounded-xl"
                                   />
                                   <div className="min-w-0 flex-1">
-                                    <p className="text-sm font-semibold text-white truncate">
+                                    <p className="text-[13px] sm:text-sm font-semibold text-white truncate">
                                       {pl.name}
                                     </p>
-                                    <p className="text-xs text-slate-400 truncate">
+                                    <p className="text-[11px] sm:text-xs text-slate-400 truncate">
                                       {pl.tracks.length} song{pl.tracks.length === 1 ? '' : 's'}
                                       {pl.description ? ` · ${pl.description}` : ''}
                                     </p>
                                   </div>
                                 </div>
-                                <span className="w-9 h-9 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center shrink-0">
-                                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                                <span className="w-8 h-8 sm:w-9 sm:h-9 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center shrink-0">
+                                  <Play className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-current ml-0.5" />
                                 </span>
                               </div>
                             ))}
@@ -2421,7 +2614,7 @@ export default function App() {
                       {/* TAB 2: LIKED */}
                       {libraryTab === 'liked' && (
                         favorites.length === 0 ? (
-                          <div className="rounded-2xl ab-glass p-8 text-center space-y-2">
+                          <div className="rounded-2xl ab-glass p-6 sm:p-8 text-center space-y-2">
                             <Heart className="w-8 h-8 text-pink-300 mx-auto" />
                             <p className="text-sm text-slate-300">
                               Tap the heart on any song to save it to your Liked library.
@@ -2434,44 +2627,49 @@ export default function App() {
                               return (
                                 <div
                                   key={track.id}
-                                  className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
-                                    active ? 'bg-pink-400/10' : ''
+                                  className={`flex items-center justify-between gap-2 sm:gap-3 px-3 py-2 sm:px-4 sm:py-3 border transition-colors ${
+                                    active
+                                      ? 'border-pink-300/45 bg-pink-400/12'
+                                      : 'border-transparent hover:bg-white/[0.05]'
                                   }`}
                                 >
                                   <button
                                     type="button"
                                     onClick={() => playTrack(track, favorites)}
-                                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                                    className="ab-ripple-host ab-tactile flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 text-left rounded-xl py-0.5 pr-1"
                                   >
-                                    <TrackArtwork
-                                      src={track.artwork}
-                                      fallbackSrc={track.fallbackArtwork}
-                                      alt={track.title}
-                                      className="w-11 h-11"
-                                      roundedClass="rounded-xl"
-                                    />
+                                    <div className="relative shrink-0 rounded-lg sm:rounded-xl overflow-hidden">
+                                      <TrackArtwork
+                                        src={track.artwork}
+                                        fallbackSrc={track.fallbackArtwork}
+                                        alt={track.title}
+                                        className="w-10 h-10 sm:w-11 sm:h-11"
+                                        roundedClass="rounded-lg sm:rounded-xl"
+                                      />
+                                      {active && <PlayingEqualizer isPlaying={isPlaying} compact />}
+                                    </div>
                                     <div className="min-w-0 flex-1">
                                       <p
-                                        className={`text-sm font-semibold truncate ${
+                                        className={`text-[13px] sm:text-sm font-semibold truncate ${
                                           active ? 'text-pink-200' : 'text-white'
                                         }`}
                                       >
                                         {track.title}
                                       </p>
-                                      <p className="text-xs text-slate-400 truncate">
+                                      <p className="text-[11px] sm:text-xs text-slate-400 truncate">
                                         {track.artist} · {getQualityBadgeText(track)}
                                       </p>
                                     </div>
                                   </button>
 
-                                  <div className="flex items-center gap-1 shrink-0">
+                                  <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
                                     <span className="hidden sm:inline text-xs font-mono-tabular text-slate-400 mr-2">
                                       {formatDuration(track.duration)}
                                     </span>
                                     <button
                                       type="button"
                                       onClick={() => toggleFavorite(track)}
-                                      className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-white/10"
+                                      className="ab-ripple-host ab-tactile w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center hover:bg-white/10"
                                       aria-label="Favorite track"
                                     >
                                       <Heart className="w-4 h-4 fill-pink-300 text-pink-300" />
@@ -2479,7 +2677,7 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => openOptionsModal(track)}
-                                      className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                                      className="ab-ripple-host ab-tactile w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                                       aria-label="Track options"
                                     >
                                       <MoreVertical className="w-4 h-4" />
@@ -2495,7 +2693,7 @@ export default function App() {
                       {/* TAB 3: HISTORY (Chronological with timestamp & play count) */}
                       {libraryTab === 'history' && (
                         recentPlays.length === 0 ? (
-                          <div className="rounded-2xl ab-glass p-8 text-center space-y-2">
+                          <div className="rounded-2xl ab-glass p-6 sm:p-8 text-center space-y-2">
                             <Clock className="w-8 h-8 text-pink-300 mx-auto" />
                             <p className="text-sm text-slate-300">
                               Tracks you play will be logged here with play counts and timestamps.
@@ -2509,8 +2707,10 @@ export default function App() {
                               return (
                                 <div
                                   key={`${entry.track.id}-${entry.playedAt}`}
-                                  className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
-                                    active ? 'bg-pink-400/10' : ''
+                                  className={`flex items-center justify-between gap-2 sm:gap-3 px-3 py-2 sm:px-4 sm:py-3 border transition-colors ${
+                                    active
+                                      ? 'border-pink-300/45 bg-pink-400/12'
+                                      : 'border-transparent hover:bg-white/[0.05]'
                                   }`}
                                 >
                                   <button
@@ -2521,35 +2721,38 @@ export default function App() {
                                         recentPlays.map((r) => r.track)
                                       )
                                     }
-                                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                                    className="ab-ripple-host ab-tactile flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 text-left rounded-xl py-0.5 pr-1"
                                   >
-                                    <TrackArtwork
-                                      src={entry.track.artwork}
-                                      fallbackSrc={entry.track.fallbackArtwork}
-                                      alt={entry.track.title}
-                                      className="w-11 h-11"
-                                      roundedClass="rounded-xl"
-                                    />
+                                    <div className="relative shrink-0 rounded-lg sm:rounded-xl overflow-hidden">
+                                      <TrackArtwork
+                                        src={entry.track.artwork}
+                                        fallbackSrc={entry.track.fallbackArtwork}
+                                        alt={entry.track.title}
+                                        className="w-10 h-10 sm:w-11 sm:h-11"
+                                        roundedClass="rounded-lg sm:rounded-xl"
+                                      />
+                                      {active && <PlayingEqualizer isPlaying={isPlaying} compact />}
+                                    </div>
                                     <div className="min-w-0 flex-1">
                                       <p
-                                        className={`text-sm font-semibold truncate ${
+                                        className={`text-[13px] sm:text-sm font-semibold truncate ${
                                           active ? 'text-pink-200' : 'text-white'
                                         }`}
                                       >
                                         {entry.track.title}
                                       </p>
-                                      <p className="text-xs text-slate-400 truncate">
+                                      <p className="text-[11px] sm:text-xs text-slate-400 truncate">
                                         {entry.track.artist} · {count}× played ·{' '}
                                         {formatRelativeTime(entry.playedAt, relativeNow)}
                                       </p>
                                     </div>
                                   </button>
 
-                                  <div className="flex items-center gap-1 shrink-0">
+                                  <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
                                     <button
                                       type="button"
                                       onClick={() => toggleFavorite(entry.track)}
-                                      className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-white/10"
+                                      className="ab-ripple-host ab-tactile w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center hover:bg-white/10"
                                       aria-label="Favorite track"
                                     >
                                       <Heart
@@ -2563,7 +2766,7 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => openOptionsModal(entry.track)}
-                                      className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                                      className="ab-ripple-host ab-tactile w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                                       aria-label="Track options"
                                     >
                                       <MoreVertical className="w-4 h-4" />
@@ -2579,7 +2782,7 @@ export default function App() {
                       {/* TAB 4: LOCAL */}
                       {libraryTab === 'local' && (
                         localTracks.length === 0 ? (
-                          <div className="rounded-2xl ab-glass p-8 text-center space-y-3">
+                          <div className="rounded-2xl ab-glass p-6 sm:p-8 text-center space-y-3">
                             <Music2 className="w-8 h-8 text-pink-300 mx-auto" />
                             <p className="text-sm text-slate-300">
                               No local audio files added yet. Pick .mp3, .flac, .wav, .m4a, or .ogg
@@ -2589,7 +2792,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => fileInputRef.current?.click()}
-                                className="h-10 px-4 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-2"
+                                className="ab-ripple-host ab-tactile h-10 px-4 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-2"
                               >
                                 <Upload className="w-4 h-4 text-pink-300" />
                                 <span>Select Audio Files</span>
@@ -2603,44 +2806,49 @@ export default function App() {
                               return (
                                 <div
                                   key={track.id}
-                                  className={`flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.05] transition-colors ${
-                                    active ? 'bg-pink-400/10' : ''
+                                  className={`flex items-center justify-between gap-2 sm:gap-3 px-3 py-2 sm:px-4 sm:py-3 border transition-colors ${
+                                    active
+                                      ? 'border-pink-300/45 bg-pink-400/12'
+                                      : 'border-transparent hover:bg-white/[0.05]'
                                   }`}
                                 >
                                   <button
                                     type="button"
                                     onClick={() => playTrack(track, localTracks)}
-                                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                                    className="ab-ripple-host ab-tactile flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 text-left rounded-xl py-0.5 pr-1"
                                   >
-                                    <TrackArtwork
-                                      src={track.artwork}
-                                      fallbackSrc={track.fallbackArtwork}
-                                      alt={track.title}
-                                      className="w-11 h-11"
-                                      roundedClass="rounded-xl"
-                                    />
+                                    <div className="relative shrink-0 rounded-lg sm:rounded-xl overflow-hidden">
+                                      <TrackArtwork
+                                        src={track.artwork}
+                                        fallbackSrc={track.fallbackArtwork}
+                                        alt={track.title}
+                                        className="w-10 h-10 sm:w-11 sm:h-11"
+                                        roundedClass="rounded-lg sm:rounded-xl"
+                                      />
+                                      {active && <PlayingEqualizer isPlaying={isPlaying} compact />}
+                                    </div>
                                     <div className="min-w-0 flex-1">
                                       <p
-                                        className={`text-sm font-semibold truncate ${
+                                        className={`text-[13px] sm:text-sm font-semibold truncate ${
                                           active ? 'text-pink-200' : 'text-white'
                                         }`}
                                       >
                                         {track.title}
                                       </p>
-                                      <p className="text-xs text-slate-400 truncate">
+                                      <p className="text-[11px] sm:text-xs text-slate-400 truncate">
                                         {track.artist} · Local Audio
                                       </p>
                                     </div>
                                   </button>
 
-                                  <div className="flex items-center gap-1 shrink-0">
+                                  <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
                                     <span className="hidden sm:inline text-xs font-mono-tabular text-slate-400 mr-2">
                                       {formatDuration(track.duration)}
                                     </span>
                                     <button
                                       type="button"
                                       onClick={() => openOptionsModal(track)}
-                                      className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                                      className="ab-ripple-host ab-tactile w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                                       aria-label="Track options"
                                     >
                                       <MoreVertical className="w-4 h-4" />
@@ -2659,22 +2867,22 @@ export default function App() {
             </div>
 
             {/* RIGHT COLUMN (296px on xl Desktop, stacked cleanly below on tablet/mobile) */}
-            <div className="w-full xl:w-[296px] shrink-0 space-y-5">
+            <div className="w-full xl:w-[296px] shrink-0 space-y-4 sm:space-y-5">
               {/* 1. TOP GLOBAL SONGS */}
               {remoteConfig.features.charts_enabled && (
                 <section
                   aria-label="Top Global Songs"
-                  className="rounded-2xl ab-glass p-4 space-y-3"
+                  className="rounded-2xl ab-glass p-3 sm:p-4 space-y-2.5 sm:space-y-3"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <h2 className="font-display text-base font-bold text-white truncate">
+                    <h2 className="font-display text-sm sm:text-base font-extrabold text-white truncate">
                       Top Global Songs
                     </h2>
                     <div className="flex items-center gap-1 p-0.5 rounded-full bg-white/[0.06] border border-white/10 shrink-0">
                       <button
                         type="button"
                         onClick={() => setChartTab('new')}
-                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
+                        className={`ab-ripple-host ab-tactile px-2.5 py-1 rounded-full text-[11px] font-medium ${
                           chartTab === 'new'
                             ? 'ab-accent-gradient text-[#090814] font-semibold'
                             : 'text-slate-300 hover:text-white'
@@ -2685,7 +2893,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setChartTab('global')}
-                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
+                        className={`ab-ripple-host ab-tactile px-2.5 py-1 rounded-full text-[11px] font-medium ${
                           chartTab === 'global'
                             ? 'ab-accent-gradient text-[#090814] font-semibold'
                             : 'text-slate-300 hover:text-white'
@@ -2696,12 +2904,12 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-1 sm:space-y-1.5">
                     {isHomeLoading && chartTracks.length === 0 ? (
                       Array.from({ length: 5 }).map((_, i) => (
                         <div
                           key={i}
-                          className="h-12 rounded-xl bg-white/[0.04] animate-pulse"
+                          className="h-11 sm:h-12 rounded-xl bg-white/[0.04] animate-pulse"
                         />
                       ))
                     ) : (
@@ -2710,28 +2918,33 @@ export default function App() {
                         return (
                         <div
                           key={track.id}
-                          className={`flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 transition-colors ${
-                            active ? 'bg-pink-400/12' : 'hover:bg-white/[0.05]'
+                          className={`flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 border transition-colors ${
+                            active
+                              ? 'border-pink-300/45 bg-pink-400/12'
+                              : 'border-transparent hover:bg-white/[0.05]'
                           }`}
                         >
                           <button
                             type="button"
                             onClick={() => playTrack(track, chartTracks)}
-                            className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                            className="ab-ripple-host ab-tactile flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 text-left rounded-lg py-0.5 pr-1"
                           >
-                            <span className="w-4 text-xs font-mono-tabular text-slate-400 shrink-0 text-center">
+                            <span className="w-4 text-[11px] sm:text-xs font-mono-tabular text-slate-400 shrink-0 text-center">
                               {idx + 1}
                             </span>
-                            <TrackArtwork
-                              src={track.artwork}
-                              fallbackSrc={track.fallbackArtwork}
-                              alt={track.title}
-                              className="w-10 h-10"
-                              roundedClass="rounded-lg"
-                            />
+                            <div className="relative shrink-0 rounded-lg overflow-hidden">
+                              <TrackArtwork
+                                src={track.artwork}
+                                fallbackSrc={track.fallbackArtwork}
+                                alt={track.title}
+                                className="w-10 h-10"
+                                roundedClass="rounded-lg"
+                              />
+                              {active && <PlayingEqualizer isPlaying={isPlaying} compact />}
+                            </div>
                             <div className="min-w-0 flex-1">
                               <p
-                                className={`text-xs font-semibold truncate ${
+                                className={`text-[13px] sm:text-xs font-semibold truncate ${
                                   active ? 'text-pink-200' : 'text-white'
                                 }`}
                               >
@@ -2748,7 +2961,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => openOptionsModal(track)}
-                              className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                              className="ab-ripple-host ab-tactile w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
                               aria-label={`Options for ${track.title}`}
                             >
                               <MoreVertical className="w-3.5 h-3.5" />
@@ -2764,10 +2977,12 @@ export default function App() {
               {/* 2. RECENT PLAYED */}
               <section
                 aria-label="Recent Played"
-                className="rounded-2xl ab-glass p-4 space-y-3"
+                className="rounded-2xl ab-glass p-3 sm:p-4 space-y-2.5 sm:space-y-3"
               >
                 <div className="flex items-center justify-between">
-                  <h2 className="font-display text-base font-bold text-white">Recent Played</h2>
+                  <h2 className="font-display text-sm sm:text-base font-extrabold text-white">
+                    Recent Played
+                  </h2>
                 </div>
 
                 {recentPlays.length === 0 ? (
@@ -2775,49 +2990,63 @@ export default function App() {
                     Tracks you play will appear here with timestamps.
                   </p>
                 ) : (
-                  <div className="space-y-1.5">
-                    {recentPlays.slice(0, 5).map((entry) => (
-                      <div
-                        key={`${entry.track.id}-${entry.playedAt}`}
-                        className="flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 hover:bg-white/[0.05] transition-colors"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => playTrack(entry.track)}
-                          className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                  <div className="space-y-1 sm:space-y-1.5">
+                    {recentPlays.slice(0, 5).map((entry) => {
+                      const active = currentTrack?.id === entry.track.id;
+                      return (
+                        <div
+                          key={`${entry.track.id}-${entry.playedAt}`}
+                          className={`flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 border transition-colors ${
+                            active
+                              ? 'border-pink-300/45 bg-pink-400/12'
+                              : 'border-transparent hover:bg-white/[0.05]'
+                          }`}
                         >
-                          <TrackArtwork
-                            src={entry.track.artwork}
-                            fallbackSrc={entry.track.fallbackArtwork}
-                            alt={entry.track.title}
-                            className="w-9 h-9"
-                            roundedClass="rounded-lg"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-semibold text-white truncate">
-                              {entry.track.title}
-                            </p>
-                            <p className="text-[11px] text-slate-400 truncate">
-                              {entry.track.artist}
-                            </p>
-                          </div>
-                        </button>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          <span className="text-[11px] text-slate-400 whitespace-nowrap">
-                            {formatRelativeTime(entry.playedAt, relativeNow)}
-                          </span>
                           <button
                             type="button"
-                            onClick={() => openOptionsModal(entry.track)}
-                            className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
-                            aria-label={`Options for ${entry.track.title}`}
+                            onClick={() => playTrack(entry.track)}
+                            className="ab-ripple-host ab-tactile flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 text-left rounded-lg py-0.5 pr-1"
                           >
-                            <MoreVertical className="w-3.5 h-3.5" />
+                            <div className="relative shrink-0 rounded-lg overflow-hidden">
+                              <TrackArtwork
+                                src={entry.track.artwork}
+                                fallbackSrc={entry.track.fallbackArtwork}
+                                alt={entry.track.title}
+                                className="w-9 h-9"
+                                roundedClass="rounded-lg"
+                              />
+                              {active && <PlayingEqualizer isPlaying={isPlaying} compact />}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p
+                                className={`text-[13px] sm:text-xs font-semibold truncate ${
+                                  active ? 'text-pink-200' : 'text-white'
+                                }`}
+                              >
+                                {entry.track.title}
+                              </p>
+                              <p className="text-[11px] text-slate-400 truncate">
+                                {entry.track.artist}
+                              </p>
+                            </div>
                           </button>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <span className="text-[11px] text-slate-400 whitespace-nowrap">
+                              {formatRelativeTime(entry.playedAt, relativeNow)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => openOptionsModal(entry.track)}
+                              className="ab-ripple-host ab-tactile w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10"
+                              aria-label={`Options for ${entry.track.title}`}
+                            >
+                              <MoreVertical className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>
@@ -2880,7 +3109,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setShuffle((s) => !s)}
-              className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+              className={`ab-ripple-host ab-tactile w-8 h-8 rounded-full flex items-center justify-center ${
                 shuffle ? 'text-pink-300 bg-pink-300/15' : 'text-slate-400 hover:text-white'
               }`}
               aria-label="Toggle shuffle"
@@ -2891,7 +3120,7 @@ export default function App() {
             <button
               type="button"
               onClick={handlePrev}
-              className="w-9 h-9 rounded-full flex items-center justify-center text-slate-200 hover:text-white hover:bg-white/10 transition-colors"
+              className="ab-ripple-host ab-tactile w-9 h-9 rounded-full flex items-center justify-center text-slate-200 hover:text-white hover:bg-white/10"
               aria-label="Previous track"
             >
               <SkipBack className="w-4 h-4 fill-current" />
@@ -2900,7 +3129,9 @@ export default function App() {
             <button
               type="button"
               onClick={togglePlayPause}
-              className="w-10 h-10 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center shadow-[0_0_24px_rgba(249,168,212,0.45)] hover:scale-105 active:scale-95 transition-transform"
+              className={`ab-ripple-host ab-tactile w-10 h-10 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center hover:scale-105 active:scale-90 transition-transform duration-150 ${
+                isPlaying ? 'ab-play-halo' : 'shadow-[0_0_24px_rgba(249,168,212,0.45)]'
+              }`}
               aria-label={isPlaying ? 'Pause' : 'Play'}
             >
               {isPlaying ? (
@@ -2913,7 +3144,7 @@ export default function App() {
             <button
               type="button"
               onClick={handleNext}
-              className="w-9 h-9 rounded-full flex items-center justify-center text-slate-200 hover:text-white hover:bg-white/10 transition-colors"
+              className="ab-ripple-host ab-tactile w-9 h-9 rounded-full flex items-center justify-center text-slate-200 hover:text-white hover:bg-white/10"
               aria-label="Next track"
             >
               <SkipForward className="w-4 h-4 fill-current" />
@@ -2924,7 +3155,7 @@ export default function App() {
               onClick={() =>
                 setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
               }
-              className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+              className={`ab-ripple-host ab-tactile w-8 h-8 rounded-full flex items-center justify-center ${
                 repeat !== 'off' ? 'text-pink-300 bg-pink-300/15' : 'text-slate-400 hover:text-white'
               }`}
               aria-label={`Repeat mode ${repeat}`}
@@ -3018,21 +3249,31 @@ export default function App() {
 
       {/* MOBILE FLOATING MINI-PLAYER + BOTTOM NAVIGATION DOCK (< 640px) */}
       <div className="sm:hidden fixed bottom-0 left-0 right-0 z-30">
-        {/* Compact Floating Mini-Player */}
+        {/* Compact Floating Mini-Player with Animated Top Progress Bar */}
         {currentTrack && (
-        <div className="mx-3 mb-2 rounded-2xl bg-[#131126]/95 backdrop-blur-xl border border-[rgba(244,180,224,0.24)] shadow-[0_10px_32px_rgba(0,0,0,0.55)] px-3 py-2 flex items-center justify-between gap-2.5">
+        <div className="relative overflow-hidden mx-3 mb-2 rounded-2xl bg-[#131126]/95 backdrop-blur-xl border border-[rgba(244,180,224,0.24)] shadow-[0_10px_32px_rgba(0,0,0,0.55)] px-3 pt-2.5 pb-2 flex items-center justify-between gap-2.5">
+          {/* Slim Animated Gradient Progress Line */}
+          <div className="absolute top-0 left-0 right-0 h-[2.5px] bg-white/10 pointer-events-none">
+            <div
+              className="h-full ab-accent-gradient transition-[width] duration-150 ease-linear shadow-[0_0_8px_rgba(249,168,212,0.75)]"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+
           <button
             type="button"
             onClick={openFullPlayerModal}
-            className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+            className="ab-ripple-host ab-tactile flex items-center gap-2.5 min-w-0 flex-1 text-left rounded-xl py-0.5 pr-1"
           >
-            <TrackArtwork
-              src={currentTrack.artwork}
-              fallbackSrc={currentTrack.fallbackArtwork}
-              alt={currentTrack.title}
-              className="w-10 h-10"
-              roundedClass="rounded-xl"
-            />
+            <div key={currentTrack.id} className="relative shrink-0 animate-ab-art-crossfade rounded-xl overflow-hidden">
+              <TrackArtwork
+                src={currentTrack.artwork}
+                fallbackSrc={currentTrack.fallbackArtwork}
+                alt={currentTrack.title}
+                className="w-10 h-10"
+                roundedClass="rounded-xl"
+              />
+            </div>
             <div className="min-w-0 flex-1">
               <p className="text-xs font-semibold text-white truncate">{currentTrack.title}</p>
               <p className="text-[11px] text-slate-400 truncate">
@@ -3045,7 +3286,9 @@ export default function App() {
             <button
               type="button"
               onClick={togglePlayPause}
-              className="w-10 h-10 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center"
+              className={`ab-ripple-host ab-tactile w-9 h-9 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center active:scale-90 transition-transform duration-150 ${
+                isPlaying ? 'ab-play-halo' : ''
+              }`}
               aria-label={isPlaying ? 'Pause' : 'Play'}
             >
               {isPlaying ? (
@@ -3057,7 +3300,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => openOptionsModal(currentTrack)}
-              className="w-10 h-10 rounded-full flex items-center justify-center text-slate-300"
+              className="ab-ripple-host ab-tactile w-9 h-9 rounded-full flex items-center justify-center text-slate-300"
               aria-label="Track options"
             >
               <MoreVertical className="w-4 h-4" />
@@ -3066,11 +3309,21 @@ export default function App() {
         </div>
         )}
 
-        {/* Sleek Bottom Navigation Dock */}
+        {/* Sleek Bottom Navigation Dock with Elastic Sliding Pill */}
         <nav
           aria-label="Mobile navigation"
-          className="h-14 bg-[#0b0918]/95 backdrop-blur-xl border-t border-[rgba(244,180,224,0.16)] grid grid-cols-3 items-center px-2"
+          className="relative h-14 bg-[#0b0918]/95 backdrop-blur-xl border-t border-[rgba(244,180,224,0.16)] grid grid-cols-3 items-center px-2"
         >
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1.5 bottom-1.5 left-2 w-[calc((100%-1rem)/3)] px-1 transition-transform duration-300 ease-[cubic-bezier(0.22,1.08,0.36,1)]"
+            style={{ transform: `translateX(${activeNavIndex * 100}%)` }}
+          >
+            <div className="w-full h-full rounded-xl bg-white/[0.08] border border-pink-300/25 relative overflow-hidden">
+              <span className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-[2px] rounded-full bg-gradient-to-r from-pink-300 via-purple-300 to-sky-300 shadow-[0_0_10px_rgba(249,168,212,0.85)]" />
+            </div>
+          </div>
+
           {[
             { id: 'overview' as NavSection, label: 'Home', icon: Home },
             { id: 'explore' as NavSection, label: 'Explore', icon: Compass },
@@ -3083,7 +3336,7 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 onClick={() => navigateToSection(tab.id)}
-                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                className={`ab-ripple-host ab-tactile relative z-10 min-h-[44px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition-colors ${
                   active ? 'text-pink-200' : 'text-slate-400'
                 }`}
               >

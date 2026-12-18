@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   Heart,
@@ -14,6 +14,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { useAnimatedMount } from '../hooks/useAnimatedMount';
 import type { LyricLine, RepeatMode, Track } from '../types/music';
 import { formatDuration } from '../utils/deepLinks';
 import { TrackArtwork } from './TrackArtwork';
@@ -72,15 +73,22 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   onOpenInApp,
 }) => {
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
+  const [renderedTrack, setRenderedTrack] = useState<Track | null>(track);
+  const isOpen = open && Boolean(track);
+  const { mounted, visible } = useAnimatedMount(isOpen, 280);
 
   useEffect(() => {
-    if (!open) return;
+    if (track) setRenderedTrack(track);
+  }, [track]);
+
+  useEffect(() => {
+    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [isOpen, onClose]);
 
   const activeIndex = useMemo(() => {
     if (lyrics.length === 0) return -1;
@@ -96,19 +104,22 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   }, [lyrics, currentTime]);
 
   useEffect(() => {
-    if (open && activeLineRef.current) {
+    if (isOpen && activeLineRef.current) {
       activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [activeIndex, open]);
+  }, [activeIndex, isOpen]);
 
-  if (!open || !track) return null;
+  if (!mounted || !renderedTrack) return null;
 
-  const safeDuration = Math.max(duration || track.duration || 30, 1);
+  const activeTrack = track || renderedTrack;
+  const safeDuration = Math.max(duration || activeTrack.duration || 30, 1);
   const progressPct = Math.min(100, Math.max(0, (currentTime / safeDuration) * 100));
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-[#131126] text-slate-100 overflow-hidden"
+      className={`fixed inset-0 z-50 flex flex-col bg-[#131126] text-slate-100 overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.22,1.08,0.36,1)] ${
+        visible ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label="Full screen music player"
@@ -126,7 +137,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
+          className="ab-ripple-host ab-tactile min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10"
           aria-label="Minimize full player"
         >
           <ChevronDown className="w-6 h-6" />
@@ -135,15 +146,15 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         <div className="text-center min-w-0 px-2">
           <p className="text-[11px] uppercase tracking-[0.18em] text-pink-200/80 font-medium">
             Now Playing ·{' '}
-            {track.qualityTag ||
-              (track.source === 'local'
+            {activeTrack.qualityTag ||
+              (activeTrack.source === 'local'
                 ? 'Local Audio'
-                : track.isFullLength
+                : activeTrack.isFullLength
                   ? '320 kbps • Full'
                   : '30s Preview')}
           </p>
           <p className="text-xs text-slate-400 truncate max-w-[220px] sm:max-w-md">
-            {track.album}
+            {activeTrack.album}
           </p>
         </div>
 
@@ -151,8 +162,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           {openInAppEnabled && (
             <button
               type="button"
-              onClick={() => onOpenInApp(track)}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#1e1b38] hover:bg-[#272347] border border-[rgba(244,180,224,0.22)] text-xs font-medium text-pink-100 transition-colors whitespace-nowrap"
+              onClick={() => onOpenInApp(activeTrack)}
+              className="ab-ripple-host ab-tactile hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#1e1b38] hover:bg-[#272347] border border-[rgba(244,180,224,0.22)] text-xs font-medium text-pink-100 whitespace-nowrap"
             >
               <Smartphone className="w-3.5 h-3.5 text-pink-300" />
               <span>Open in App</span>
@@ -160,8 +171,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           )}
           <button
             type="button"
-            onClick={() => onOpenOptions(track)}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
+            onClick={() => onOpenOptions(activeTrack)}
+            className="ab-ripple-host ab-tactile min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10"
             aria-label="More track options"
           >
             <MoreVertical className="w-5 h-5" />
@@ -178,11 +189,18 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         >
           {/* Left: Artwork + Controls */}
           <div className={`${lyricsEnabled ? 'lg:col-span-6' : ''} flex flex-col items-center`}>
-            <div className="w-full max-w-[320px] sm:max-w-[360px] aspect-square rounded-3xl p-1.5 bg-gradient-to-br from-pink-300/25 via-purple-400/20 to-sky-300/25 shadow-[0_24px_60px_rgba(0,0,0,0.6)]">
+            <div
+              key={activeTrack.id}
+              className={`animate-ab-art-crossfade w-full max-w-[290px] sm:max-w-[360px] aspect-square rounded-3xl p-1.5 bg-gradient-to-br from-pink-300/30 via-purple-400/20 to-sky-300/30 transition-all duration-500 ease-out ${
+                isPlaying
+                  ? 'scale-100 shadow-[0_24px_64px_rgba(249,168,212,0.24),0_16px_40px_rgba(0,0,0,0.62)]'
+                  : 'scale-[0.92] opacity-90 shadow-[0_14px_34px_rgba(0,0,0,0.5)]'
+              }`}
+            >
               <TrackArtwork
-                src={track.artwork}
-                fallbackSrc={track.fallbackArtwork}
-                alt={`${track.title} album art`}
+                src={activeTrack.artwork}
+                fallbackSrc={activeTrack.fallbackArtwork}
+                alt={`${activeTrack.title} album art`}
                 className="w-full h-full"
                 roundedClass="rounded-[20px]"
               />
@@ -191,21 +209,21 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             <div className="w-full max-w-[400px] mt-6 flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <h2 className="font-display text-xl sm:text-2xl font-bold text-white truncate">
-                  {track.title}
+                  {activeTrack.title}
                 </h2>
                 <p className="text-sm sm:text-base text-slate-300 truncate mt-0.5">
-                  {track.artist}
+                  {activeTrack.artist}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => onToggleFavorite(track)}
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/10 transition-colors"
+                onClick={() => onToggleFavorite(activeTrack)}
+                className="ab-ripple-host ab-tactile min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/10"
                 aria-label={isFavorite ? 'Remove from favorites' : 'Add to favorites'}
               >
                 <Heart
-                  className={`w-5 h-5 ${
-                    isFavorite ? 'fill-pink-300 text-pink-300' : 'text-slate-300'
+                  className={`w-5 h-5 transition-transform duration-200 ${
+                    isFavorite ? 'fill-pink-300 text-pink-300 scale-110' : 'text-slate-300'
                   }`}
                 />
               </button>
@@ -216,7 +234,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               <div className="relative h-5 flex items-center">
                 <div className="w-full h-1.5 rounded-full bg-white/12 overflow-hidden">
                   <div
-                    className="h-full ab-accent-gradient rounded-full"
+                    className="h-full ab-accent-gradient rounded-full transition-[width] duration-150 ease-linear"
                     style={{ width: `${progressPct}%` }}
                   />
                 </div>
@@ -242,7 +260,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               <button
                 type="button"
                 onClick={onToggleShuffle}
-                className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors ${
+                className={`ab-ripple-host ab-tactile min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full ${
                   shuffle ? 'text-pink-300 bg-pink-300/15' : 'text-slate-400 hover:text-white'
                 }`}
                 aria-label="Toggle shuffle"
@@ -253,7 +271,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               <button
                 type="button"
                 onClick={onPrev}
-                className="min-w-[48px] min-h-[48px] flex items-center justify-center rounded-full text-white hover:bg-white/10 transition-colors"
+                className="ab-ripple-host ab-tactile min-w-[48px] min-h-[48px] flex items-center justify-center rounded-full text-white hover:bg-white/10"
                 aria-label="Previous track"
               >
                 <SkipBack className="w-6 h-6 fill-current" />
@@ -262,7 +280,9 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               <button
                 type="button"
                 onClick={onTogglePlay}
-                className="w-16 h-16 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center shadow-[0_10px_30px_rgba(249,168,212,0.4)] hover:scale-105 active:scale-95 transition-transform"
+                className={`ab-ripple-host ab-tactile w-16 h-16 rounded-full ab-accent-gradient text-[#090814] flex items-center justify-center hover:scale-105 active:scale-90 transition-transform duration-150 ${
+                  isPlaying ? 'ab-play-halo' : 'shadow-[0_10px_28px_rgba(249,168,212,0.34)]'
+                }`}
                 aria-label={isPlaying ? 'Pause' : 'Play'}
               >
                 {isPlaying ? (
@@ -275,7 +295,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               <button
                 type="button"
                 onClick={onNext}
-                className="min-w-[48px] min-h-[48px] flex items-center justify-center rounded-full text-white hover:bg-white/10 transition-colors"
+                className="ab-ripple-host ab-tactile min-w-[48px] min-h-[48px] flex items-center justify-center rounded-full text-white hover:bg-white/10"
                 aria-label="Next track"
               >
                 <SkipForward className="w-6 h-6 fill-current" />
@@ -284,7 +304,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               <button
                 type="button"
                 onClick={onCycleRepeat}
-                className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors ${
+                className={`ab-ripple-host ab-tactile min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full ${
                   repeat !== 'off' ? 'text-pink-300 bg-pink-300/15' : 'text-slate-400 hover:text-white'
                 }`}
                 aria-label={`Repeat mode: ${repeat}`}
@@ -302,7 +322,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               <button
                 type="button"
                 onClick={() => onVolumeChange(volume > 0 ? 0 : 0.8)}
-                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-300 hover:text-white"
+                className="ab-ripple-host ab-tactile min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-300 hover:text-white"
                 aria-label={volume === 0 ? 'Unmute' : 'Mute'}
               >
                 {volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
@@ -330,7 +350,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
           {/* Right: Synced Lyrics */}
           {lyricsEnabled && (
-            <div className="lg:col-span-6 h-[340px] lg:h-[480px] rounded-2xl bg-[#191632] border border-[rgba(244,180,224,0.18)] p-5 sm:p-6 flex flex-col">
+            <div className="lg:col-span-6 h-[320px] lg:h-[480px] rounded-2xl bg-[#191632] border border-[rgba(244,180,224,0.18)] p-5 sm:p-6 flex flex-col">
               <div className="flex items-center justify-between pb-3 border-b border-white/10">
                 <h3 className="font-display text-sm font-semibold tracking-wide text-pink-200">
                   Synced Lyrics
@@ -338,7 +358,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                 <span className="text-xs text-slate-400">Tap any line to seek</span>
               </div>
 
-              <div className="flex-1 overflow-y-auto ab-scrollbar py-6 space-y-3 pr-2">
+              <div className="flex-1 overflow-y-auto ab-scrollbar py-6 space-y-2.5 pr-2">
                 {lyricsLoading ? (
                   <div className="space-y-3 pt-4">
                     <div className="h-5 w-3/4 rounded bg-white/10 animate-pulse" />
@@ -358,10 +378,10 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                         ref={isActive ? activeLineRef : null}
                         type="button"
                         onClick={() => onSeek(line.time)}
-                        className={`block w-full text-left rounded-xl px-3 py-2 transition-all duration-200 ${
+                        className={`ab-ripple-host block w-full text-left rounded-xl px-3.5 py-2 origin-left transition-all duration-300 ease-out ${
                           isActive
-                            ? 'text-lg sm:text-xl font-bold text-white bg-white/10 shadow-[0_0_24px_rgba(249,168,212,0.12)]'
-                            : 'text-base text-slate-400 hover:text-slate-200 hover:bg-white/5'
+                            ? 'text-lg sm:text-xl font-bold text-white scale-[1.03] bg-pink-400/12 border border-pink-300/25 shadow-[0_0_26px_rgba(249,168,212,0.18)]'
+                            : 'text-base text-slate-400/80 hover:text-slate-200 hover:bg-white/5 scale-100 border border-transparent'
                         }`}
                       >
                         {line.text}
