@@ -21,34 +21,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - Fix audio playback reliability across MultiSourceClient, YtMusicClient/YtStreamResolver, SaavnClient, OriginalTrackMatcher, and PlaybackService so songs never stall or fail to play:
-
-1. MULTI-CLIENT YOUTUBE STREAM RESOLVER (YtMusicClient / YtStreamResolver):
-- When resolving a YouTube videoId for playback, try clients sequentially with a 5-second timeout each until a direct playable audio URL (non-empty `url` field, skipping `signatureCipher` entries) is returned:
-  a) InnerTube `ANDROID_VR` client (`clientName: "ANDROID_VR"`, `clientVersion: "1.56.21"`) via `https://youtubei.googleapis.com/youtubei/v1/player` — reliably returns direct un-ciphered `adaptiveFormats` audio streams (`audio/mp4` itag 140/141 or `audio/webm` itag 251).
-  b) InnerTube `IOS` client (`clientName: "IOS"`, `clientVersion: "19.29.1"`).
-  c) InnerTube `TVHTML5_SIMPLY_EMBEDDED_PLAYER` client.
-  d) Public Piped/Invidious fallback endpoints.
-- Prefer `audio/mp4` (m4a, itag 140) or `audio/webm` (opus, itag 251) with highest bitrate and verified non-blank `url`.
-
-2. SMART ORIGINAL-VOCAL MATCHING & RELIABLE JIOSAAVN FALLBACK (OriginalTrackMatcher & SaavnClient):
-- Keep rejecting obvious fake/non-original knockoffs (`karaoke`, `instrumental`, `bgm`, `8d`, `ringtone`, `cover`, `tribute`, `piano version`, `slowed`, `reverb`) UNLESS the user's query explicitly contains that word.
-- Fix false rejections of genuine original songs: normalize titles and artist names before comparing by stripping parenthetical suffixes like `(From "...")`, `[Official Video]`, `feat.`/`ft.`, extra punctuation, and case differences. If the core song title matches and it is not a knockoff keyword, accept it instead of returning null.
-- In `SaavnClient`, support both official JioSaavn JSON `encrypted_media_url` decryption (DES-ECB, key `"38346591"`, preferring `_320.mp4` -> `_160.mp4` -> `_96.mp4` over HTTPS) and direct `downloadUrl`/`media_url` fields.
-- In `MultiSourceClient`, resolve playback with clean fallback order: Primary resolved stream (JioSaavn 320kbps or YouTube direct audio) -> Secondary source automatically if the primary returns null or fails HTTP validation.
-
-3. MEDIA3 PLAYBACKSERVICE HTTP HEADERS & AUTOMATIC 403 RETRY:
-- Configure Media3 `DefaultHttpDataSource.Factory` with a standard User-Agent (`Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36`), `setAllowCrossProtocolRedirects(true)`, and 15-second connect/read timeouts.
-- Ensure local device tracks (`content://` and `file://` URIs) bypass all network resolvers and play directly via `DefaultDataSource.Factory`.
-- In `PlaybackService` `Player.Listener.onPlayerError`: if playback fails with HTTP 403/410 or IO error (`ERROR_CODE_IO_BAD_HTTP_STATUS` / `ERROR_CODE_IO_NETWORK_CONNECTION_FAILED`), automatically re-resolve the track using the alternate source in `MultiSourceClient` (up to 2 automatic retries per track, clearing any stale cached stream URL first) and resume playback seamlessly. Show a short user-friendly error message only if all sources fail.
-
-4. STRICT BUILD & COMPATIBILITY GUARDRAILS:
-- Increment `versionCode` by +1 from the current value in `app/build.gradle.kts` (do not hardcode an arbitrary number) and bump `versionName` cleanly (+0.0.1).
-- Do NOT modify `applicationId` (`com.rahul.auris`), `namespace`, `MainActivity` package (`com.example`), `signingConfigs`, `.github/workflows/build-apk.yml`, Room database schemas, or Eclipse Core `APP_ID = "akari"`.
-- Do NOT run Gradle commands inside the preview environment.
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Install dependencies
-        run: npm install --legacy-peer-deps
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Build production bundle
         run: npm run build
