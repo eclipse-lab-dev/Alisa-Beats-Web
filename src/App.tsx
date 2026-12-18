@@ -789,11 +789,15 @@ export default function App() {
           <button
             type="button"
             onClick={() => setShowAccountDrawer(true)}
-            className="w-10 h-10 rounded-full ab-glass flex items-center justify-center text-sm font-bold text-pink-100 hover:border-pink-300/60 transition-colors shrink-0"
+            className="w-10 h-10 rounded-xl overflow-hidden border border-[rgba(244,180,224,0.38)] shadow-[0_0_18px_rgba(249,168,212,0.24)] hover:border-pink-300/75 transition-colors shrink-0 bg-[#131126]"
             aria-label="Open account and settings"
             title={displayName}
           >
-            {displayName.charAt(0).toUpperCase()}
+            <img
+              src="./icon.png?v=2"
+              alt={displayName}
+              className="w-full h-full object-cover"
+            />
           </button>
         </div>
       </header>

@@ -5,7 +5,7 @@ import './index.css';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    const swUrl = `${import.meta.env.BASE_URL}sw.js`;
+    const swUrl = `${import.meta.env.BASE_URL}sw.js?v=2`;
     navigator.serviceWorker.register(swUrl).catch(() => {
       // Service worker registration failed silently in unsupported contexts
     });

@@ -1,14 +1,13 @@
-const CACHE_NAME = 'alisa-beats-v1';
+const CACHE_NAME = 'alisa-beats-v2';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
-  './manifest.webmanifest',
-  './icon.svg',
-  './favicon.png',
+  './manifest.webmanifest?v=2',
+  './icon.png?v=2',
+  './icon.png',
+  './icon-192.png',
+  './icon-512.png',
   './apple-touch-icon.png',
-  './pwa-192x192.png',
-  './pwa-512x512.png',
-  './pwa-maskable-512x512.png',
 ];
 
 self.addEventListener('install', (event) => {

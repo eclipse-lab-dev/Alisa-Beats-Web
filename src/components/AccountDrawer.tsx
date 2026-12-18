@@ -85,9 +85,11 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
       >
         <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-full ab-accent-gradient text-[#090814] font-bold flex items-center justify-center">
-              {(displayName || 'A').charAt(0).toUpperCase()}
-            </div>
+            <img
+              src="./icon.png?v=2"
+              alt={displayName}
+              className="w-10 h-10 rounded-xl object-cover border border-[rgba(244,180,224,0.38)] shadow-[0_0_18px_rgba(249,168,212,0.25)] shrink-0 bg-[#1b1833]"
+            />
             <div>
               <h2 className="font-display text-base font-bold text-white">Account & Settings</h2>
               <p className="text-xs text-slate-400">Personalize Alisa Beats</p>
