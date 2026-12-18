@@ -277,16 +277,13 @@ export function getNeutralDiscoverySeeds(): NeutralSeedConfig {
 
 /**
  * Returns neutral discovery chips for brand-new users, and automatically prepends
- * personalized artists, genres, and languages as the user plays and likes tracks.
+ * only artists and genres the user has actually played or liked.
  */
 export function getPersonalizedExploreChips(profile: TasteProfile): string[] {
   const topArtists = topKeys(profile.artists, 3);
   const topGenres = topKeys(profile.genres, 2);
-  const topLangs = topKeys(profile.languages, 2).map(
-    (l) => `${l.charAt(0).toUpperCase() + l.slice(1)} Hits`
-  );
 
-  const personalized = [...topArtists, ...topGenres, ...topLangs];
+  const personalized = [...topArtists, ...topGenres];
   const combined = [...personalized, ...NEUTRAL_EXPLORE_CHIPS];
 
   const seen = new Set<string>();

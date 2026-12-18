@@ -2,11 +2,17 @@ import type { Track } from '../types/music';
 import { searchItunesTracks } from './itunesApi';
 
 const MIRROR_TIMEOUT_MS = 9000;
+const YOUTUBE_SEARCH_TIMEOUT_MS = 6000;
 
 const JIOSAAVN_MIRRORS = [
   'https://saavn.sumit.co/api',
   'https://jiosaavn-api-privatecvc2.vercel.app',
   'https://saavn.dev/api',
+];
+
+const INVIDIOUS_MIRRORS = [
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
 ];
 
 const PIPED_MIRRORS = [
@@ -24,6 +30,11 @@ const KNOCKOFF_KEYWORDS = [
   'bgm',
   'lullaby',
   'piano version',
+  'nightcore',
+  'slowed',
+  'reverb',
+  'reaction',
+  'tutorial',
 ];
 
 const KNOCKOFF_ARTIST_PATTERNS = [
@@ -45,7 +56,7 @@ export function unescapeHtmlEntities(input: string): string {
   return input
     .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
-    .replace(/&#039;|&apos;/g, "'")
+    .replace(/&#039;|&apos;|&#39;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&#(\d+);/g, (_, code) => {
@@ -56,6 +67,7 @@ export function unescapeHtmlEntities(input: string): string {
 
 function toHttps(url?: string): string {
   if (!url) return '';
+  if (url.startsWith('//')) return `https:${url}`;
   if (url.startsWith('http://')) return `https://${url.slice(7)}`;
   return url;
 }
@@ -65,7 +77,10 @@ function normalizeForMatch(input: string): string {
     .toLowerCase()
     .replace(/\([^)]*\)/g, ' ')
     .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/\b(feat\.?|ft\.?|from|original|remastered|version|audio|lyrics|official)\b/gi, ' ')
+    .replace(
+      /\b(feat\.?|ft\.?|from|original|remastered|version|official|audio|video|mv|pv|lyrics?|topic|hd|4k)\b/gi,
+      ' '
+    )
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -75,7 +90,8 @@ function extractPrimaryArtist(artist: string): string {
   return (
     artist
       .split(/,|&|feat\.?|ft\.?|×|x\b/i)[0]
-      ?.trim() || artist.trim()
+      ?.replace(/\s*-\s*topic$/i, '')
+      .trim() || artist.trim()
   );
 }
 
@@ -83,6 +99,16 @@ function tokenize(text: string): string[] {
   return normalizeForMatch(text)
     .split(' ')
     .filter((w) => w.length > 1);
+}
+
+function uniqueTokens(tokens: string[]): string[] {
+  return Array.from(new Set(tokens));
+}
+
+function isDiscoveryQuery(query: string): boolean {
+  return /\b(trending|new music releases|new releases|top hits|top global|popular hits|chill acoustic|high energy|focus ambient|late night|daily discovery|music|songs|playlist|mix|sessions)\b/i.test(
+    query
+  );
 }
 
 function isKnockoffTrack(title: string, artist: string, album: string, query: string): boolean {
@@ -282,7 +308,20 @@ async function searchJioSaavnMirrors(
   return [];
 }
 
+// ---------- YouTube Multi-Source Search (Invidious + Piped + ytInitialData HTML parser) ----------
+
+interface InvidiousSearchItem {
+  type?: string;
+  videoId?: string;
+  title?: string;
+  author?: string;
+  lengthSeconds?: number;
+  liveNow?: boolean;
+  videoThumbnails?: Array<{ url?: string; width?: number }>;
+}
+
 interface PipedSearchItem {
+  type?: string;
   url?: string;
   title?: string;
   uploaderName?: string;
@@ -290,96 +329,350 @@ interface PipedSearchItem {
   duration?: number;
 }
 
-interface PipedStreamResponse {
-  title?: string;
-  uploader?: string;
-  thumbnailUrl?: string;
-  duration?: number;
-  audioStreams?: Array<{
-    url?: string;
-    bitrate?: number;
-    mimeType?: string;
-  }>;
+function cleanYouTubeTitleAndArtist(
+  rawTitle: string,
+  rawAuthor: string
+): { title: string; artist: string } {
+  const cleanTitle = unescapeHtmlEntities(rawTitle)
+    .replace(/\s*\((official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|visualizer|hd|4k)\)/gi, '')
+    .replace(/\s*\[(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|visualizer|hd|4k)\]/gi, '')
+    .trim();
+
+  const cleanAuthor = unescapeHtmlEntities(rawAuthor)
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/\s*VEVO$/i, '')
+    .trim();
+
+  return {
+    title: cleanTitle || rawTitle.trim(),
+    artist: cleanAuthor || 'YouTube Music',
+  };
 }
 
-async function searchPipedMirrors(
+function buildYouTubeTrack(params: {
+  videoId: string;
+  rawTitle: string;
+  rawAuthor: string;
+  durationSeconds: number;
+  artwork?: string;
+  query: string;
+  index: number;
+}): Track | null {
+  const { videoId, rawTitle, rawAuthor, durationSeconds, artwork, query, index } = params;
+  if (!videoId || !rawTitle) return null;
+  if (durationSeconds > 0 && (durationSeconds < 45 || durationSeconds > 900)) {
+    // Reject Shorts / tiny clips and multi-hour compilations unless specifically queried
+    if (!/\b(mix|hour|playlist|full album)\b/i.test(query)) return null;
+  }
+
+  const { title, artist } = cleanYouTubeTitleAndArtist(rawTitle, rawAuthor);
+  if (!title || isKnockoffTrack(title, artist, '', query)) return null;
+
+  const hqThumb = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  const bestArtwork = toHttps(artwork) || hqThumb;
+
+  return {
+    id: `yt-${videoId}`,
+    videoId,
+    title,
+    artist,
+    album: 'YouTube Music',
+    duration: durationSeconds > 0 ? Math.round(durationSeconds) : 210,
+    artwork: bestArtwork,
+    fallbackArtwork: hqThumb,
+    audioUrl: '',
+    source: 'youtube',
+    genre: 'Full Stream',
+    bitrateLabel: 'YOUTUBE • FULL',
+    qualityTag: 'YouTube • Full',
+    isFullLength: true,
+    chartRank: index + 1,
+    externalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+  };
+}
+
+async function searchInvidiousMirrors(
   query: string,
-  limit = 5,
+  limit: number,
   signal?: AbortSignal
 ): Promise<Track[]> {
-  const encoded = encodeURIComponent(query.trim());
-  for (const mirror of PIPED_MIRRORS) {
+  const encoded = encodeURIComponent(query);
+  for (const mirror of INVIDIOUS_MIRRORS) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     try {
-      const searchUrl = `${mirror}/search?q=${encoded}&filter=music_songs`;
-      const res = await fetchWithTimeout(searchUrl, MIRROR_TIMEOUT_MS, signal);
+      const url = `${mirror}/api/v1/search?q=${encoded}&type=video`;
+      const res = await fetchWithTimeout(url, YOUTUBE_SEARCH_TIMEOUT_MS, signal);
       if (!res.ok) continue;
-      const data = (await res.json()) as { items?: PipedSearchItem[] };
-      const items = (data.items || [])
-        .filter(
-          (item) =>
-            item.url &&
-            item.title &&
-            !isKnockoffTrack(item.title, item.uploaderName || '', '', query)
-        )
-        .slice(0, limit);
-      if (items.length === 0) continue;
+      const items = (await res.json()) as InvidiousSearchItem[];
+      if (!Array.isArray(items)) continue;
 
-      const resolved = await Promise.all(
-        items.map(async (item, idx): Promise<Track | null> => {
-          const idMatch =
-            item.url?.match(/[?&]v=([^&]+)/) || item.url?.match(/\/watch\?v=([^&]+)/);
-          const videoId = idMatch?.[1] || item.url?.split('/').pop();
-          if (!videoId) return null;
-          try {
-            const streamRes = await fetchWithTimeout(
-              `${mirror}/streams/${encodeURIComponent(videoId)}`,
-              MIRROR_TIMEOUT_MS,
-              signal
-            );
-            if (!streamRes.ok) return null;
-            const streamJson = (await streamRes.json()) as PipedStreamResponse;
-            const audioStreams = (streamJson.audioStreams || [])
-              .filter((s) => s.url && s.url.startsWith('https://'))
-              .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-            const best = audioStreams[0];
-            if (!best?.url) return null;
-            const title = unescapeHtmlEntities(streamJson.title || item.title || 'Track');
-            const artist = unescapeHtmlEntities(
-              (streamJson.uploader || item.uploaderName || 'Artist').replace(/\s*-\s*Topic$/i, '')
-            );
-            if (isKnockoffTrack(title, artist, '', query)) return null;
-            return {
-              id: `piped-${videoId}`,
-              title,
-              artist,
-              album: 'Full Stream',
-              duration: Math.max(30, streamJson.duration || item.duration || 210),
-              artwork: toHttps(streamJson.thumbnailUrl || item.thumbnail),
-              audioUrl: best.url,
-              source: 'piped',
-              genre: 'OST & Indie',
-              bitrateLabel: '320 KBPS • FULL',
-              qualityTag: '320 kbps • Full',
-              isFullLength: true,
-              chartRank: idx + 1,
-            };
-          } catch {
-            return null;
-          }
-        })
-      );
-
-      const valid = resolved.filter((t): t is Track => t !== null);
-      if (valid.length > 0) return valid;
-    } catch (err) {
-      if ((err as Error).name === 'AbortError' && signal?.aborted) {
-        throw err;
+      const tracks: Track[] = [];
+      for (let i = 0; i < items.length && tracks.length < limit; i++) {
+        const item = items[i];
+        if (!item.videoId || !item.title || item.liveNow) continue;
+        const thumbs = [...(item.videoThumbnails || [])].sort(
+          (a, b) => (b.width || 0) - (a.width || 0)
+        );
+        const mapped = buildYouTubeTrack({
+          videoId: item.videoId,
+          rawTitle: item.title,
+          rawAuthor: item.author || 'YouTube Music',
+          durationSeconds: Number(item.lengthSeconds) || 0,
+          artwork: thumbs[0]?.url,
+          query,
+          index: i,
+        });
+        if (mapped) tracks.push(mapped);
       }
-      // Try next mirror
+      if (tracks.length > 0) return tracks;
+    } catch (err) {
+      if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
     }
   }
   return [];
+}
+
+async function searchPipedYouTubeIds(
+  query: string,
+  limit: number,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  const encoded = encodeURIComponent(query);
+  for (const mirror of PIPED_MIRRORS) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    for (const filter of ['music_songs', 'videos']) {
+      try {
+        const url = `${mirror}/search?q=${encoded}&filter=${filter}`;
+        const res = await fetchWithTimeout(url, YOUTUBE_SEARCH_TIMEOUT_MS, signal);
+        if (!res.ok) continue;
+        const data = (await res.json()) as { items?: PipedSearchItem[] };
+        const items = data.items || [];
+        const tracks: Track[] = [];
+        for (let i = 0; i < items.length && tracks.length < limit; i++) {
+          const item = items[i];
+          if (!item.url || !item.title) continue;
+          const idMatch =
+            item.url.match(/[?&]v=([a-zA-Z0-9_-]{11})/) ||
+            item.url.match(/\/([a-zA-Z0-9_-]{11})$/);
+          const videoId = idMatch?.[1];
+          if (!videoId) continue;
+          const mapped = buildYouTubeTrack({
+            videoId,
+            rawTitle: item.title,
+            rawAuthor: item.uploaderName || 'YouTube Music',
+            durationSeconds: Number(item.duration) || 0,
+            artwork: item.thumbnail,
+            query,
+            index: i,
+          });
+          if (mapped) tracks.push(mapped);
+        }
+        if (tracks.length > 0) return tracks;
+      } catch (err) {
+        if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
+      }
+    }
+  }
+  return [];
+}
+
+function parseDurationTextToSeconds(text?: string): number {
+  if (!text) return 0;
+  const parts = text
+    .trim()
+    .split(':')
+    .map((p) => Number(p.replace(/[^\d]/g, '')));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 1) return parts[0];
+  return 0;
+}
+
+function extractBalancedJsonObject(source: string, markerRegex: RegExp): unknown | null {
+  const match = markerRegex.exec(source);
+  if (!match) return null;
+  const startIdx = source.indexOf('{', match.index);
+  if (startIdx < 0) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = startIdx; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        const jsonSlice = source.slice(startIdx, i + 1);
+        try {
+          return JSON.parse(jsonSlice);
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+interface RawYtVideoRenderer {
+  videoId?: string;
+  title?: {
+    simpleText?: string;
+    runs?: Array<{ text?: string }>;
+  };
+  ownerText?: { runs?: Array<{ text?: string }> };
+  longBylineText?: { runs?: Array<{ text?: string }> };
+  shortBylineText?: { runs?: Array<{ text?: string }> };
+  lengthText?: { simpleText?: string };
+  thumbnail?: { thumbnails?: Array<{ url?: string; width?: number }> };
+}
+
+function collectVideoRenderers(node: unknown, out: RawYtVideoRenderer[], limit = 30): void {
+  if (!node || typeof node !== 'object' || out.length >= limit) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectVideoRenderers(item, out, limit);
+      if (out.length >= limit) return;
+    }
+    return;
+  }
+
+  const record = node as Record<string, unknown>;
+  if (record.videoRenderer && typeof record.videoRenderer === 'object') {
+    out.push(record.videoRenderer as RawYtVideoRenderer);
+    if (out.length >= limit) return;
+  }
+
+  for (const val of Object.values(record)) {
+    if (val && typeof val === 'object') {
+      collectVideoRenderers(val, out, limit);
+      if (out.length >= limit) return;
+    }
+  }
+}
+
+async function searchYouTubeHtmlFallback(
+  query: string,
+  limit: number,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  const searchSuffix = /\b(audio|song|op|ed|ost|official)\b/i.test(query) ? '' : ' audio';
+  const targetUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
+    `${query}${searchSuffix}`
+  )}`;
+  const proxyUrls = [
+    `https://corsproxy.io/?url=${encodeURIComponent(targetUrl)}`,
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`,
+  ];
+
+  for (const proxyUrl of proxyUrls) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    try {
+      const res = await fetchWithTimeout(proxyUrl, YOUTUBE_SEARCH_TIMEOUT_MS, signal);
+      if (!res.ok) continue;
+      const html = await res.text();
+      if (!html) continue;
+
+      const parsed =
+        extractBalancedJsonObject(html, /var\s+ytInitialData\s*=\s*/) ||
+        extractBalancedJsonObject(html, /window\["ytInitialData"\]\s*=\s*/) ||
+        extractBalancedJsonObject(html, /ytInitialData\s*=\s*/);
+
+      if (!parsed) continue;
+      const renderers: RawYtVideoRenderer[] = [];
+      collectVideoRenderers(parsed, renderers, limit + 10);
+
+      const tracks: Track[] = [];
+      const seenIds = new Set<string>();
+      for (let i = 0; i < renderers.length && tracks.length < limit; i++) {
+        const vr = renderers[i];
+        const videoId = vr.videoId;
+        if (!videoId || seenIds.has(videoId)) continue;
+        seenIds.add(videoId);
+
+        const rawTitle =
+          vr.title?.simpleText ||
+          vr.title?.runs?.map((r) => r.text || '').join('') ||
+          '';
+        const rawAuthor =
+          vr.ownerText?.runs?.[0]?.text ||
+          vr.longBylineText?.runs?.[0]?.text ||
+          vr.shortBylineText?.runs?.[0]?.text ||
+          'YouTube Music';
+        const durSec = parseDurationTextToSeconds(vr.lengthText?.simpleText);
+        // Skip livestreams (no lengthText)
+        if (!vr.lengthText?.simpleText) continue;
+
+        const thumbs = [...(vr.thumbnail?.thumbnails || [])].sort(
+          (a, b) => (b.width || 0) - (a.width || 0)
+        );
+        const mapped = buildYouTubeTrack({
+          videoId,
+          rawTitle,
+          rawAuthor,
+          durationSeconds: durSec,
+          artwork: thumbs[0]?.url,
+          query,
+          index: i,
+        });
+        if (mapped) tracks.push(mapped);
+      }
+      if (tracks.length > 0) return tracks;
+    } catch (err) {
+      if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
+    }
+  }
+  return [];
+}
+
+async function searchYouTubeMultiSource(
+  query: string,
+  limit = 15,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  // Query JSON mirrors and CORS-proxied HTML parser cleanly
+  const [invRes, pipedRes] = await Promise.allSettled([
+    searchInvidiousMirrors(query, limit, signal),
+    searchPipedYouTubeIds(query, limit, signal),
+  ]);
+
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  const invTracks = invRes.status === 'fulfilled' ? invRes.value : [];
+  const pipedTracks = pipedRes.status === 'fulfilled' ? pipedRes.value : [];
+
+  const combined: Track[] = [];
+  const seenVideoIds = new Set<string>();
+  for (const t of [...invTracks, ...pipedTracks]) {
+    if (t.videoId && !seenVideoIds.has(t.videoId)) {
+      seenVideoIds.add(t.videoId);
+      combined.push(t);
+    }
+  }
+
+  if (combined.length > 0) {
+    return combined.slice(0, limit);
+  }
+
+  // Fallback: CORS-proxied YouTube HTML ytInitialData parser
+  return searchYouTubeHtmlFallback(query, limit, signal);
 }
 
 /**
@@ -418,53 +711,107 @@ export function isSameOriginalTrack(candidate: Track, target: Pick<Track, 'title
   return overlapCount >= Math.ceil(targetArtistTokens.length * 0.6);
 }
 
-function scoreSearchRelevance(track: Track, query: string): number {
+interface RelevanceMetrics {
+  score: number;
+  matchedUniqueTokens: number;
+  totalUniqueTokens: number;
+  overlapRatio: number;
+}
+
+function evaluateTrackRelevance(track: Track, query: string): RelevanceMetrics {
   const qNorm = normalizeForMatch(query);
-  const qTokens = tokenize(query);
+  const rawQTokens = tokenize(query);
+  const qUnique = uniqueTokens(rawQTokens);
   const titleNorm = normalizeForMatch(track.title);
   const artistNorm = normalizeForMatch(track.artist);
+  const combinedNorm = `${titleNorm} ${artistNorm}`.trim();
+  const titleWordSet = new Set(tokenize(track.title));
+  const combinedWordSet = new Set(tokenize(combinedNorm));
 
   let score = 0;
 
-  if (titleNorm === qNorm) score += 120;
-  else if (titleNorm.startsWith(qNorm)) score += 75;
-  else if (qNorm && titleNorm.includes(qNorm)) score += 50;
+  if (qNorm) {
+    if (titleNorm === qNorm) score += 220;
+    else if (titleNorm.startsWith(qNorm)) score += 155;
+    else if (titleNorm.includes(qNorm)) score += 120;
 
-  if (artistNorm === qNorm) score += 95;
-  else if (artistNorm.startsWith(qNorm)) score += 60;
-  else if (qNorm && artistNorm.includes(qNorm)) score += 45;
+    if (artistNorm === qNorm) score += 110;
+    else if (artistNorm.startsWith(qNorm)) score += 75;
+    else if (artistNorm.includes(qNorm)) score += 50;
+  }
 
-  let matchedTokens = 0;
-  for (const tok of qTokens) {
-    if (titleNorm.includes(tok)) {
-      score += 18;
-      matchedTokens++;
-    } else if (artistNorm.includes(tok)) {
-      score += 15;
-      matchedTokens++;
+  // Exact repeated-word occurrence bonus (e.g. "Yowa Yowa Sensei" over "Yowa Sensei")
+  if (rawQTokens.length >= 2) {
+    let rawMatches = 0;
+    const titleWords = tokenize(track.title);
+    const poolWords = [...titleWords, ...tokenize(track.artist)];
+    for (const tok of rawQTokens) {
+      const idx = poolWords.findIndex((w) => w === tok || w.includes(tok));
+      if (idx >= 0) {
+        rawMatches++;
+        poolWords.splice(idx, 1);
+      }
+    }
+    score += rawMatches * 24;
+  }
+
+  let matchedUniqueTokens = 0;
+  for (const tok of qUnique) {
+    const exactTitleWord = titleWordSet.has(tok);
+    const exactCombinedWord = combinedWordSet.has(tok);
+    const subTitle = titleNorm.includes(tok);
+    const subArtist = artistNorm.includes(tok);
+
+    if (exactTitleWord) {
+      score += 40;
+      matchedUniqueTokens++;
+    } else if (exactCombinedWord) {
+      score += 34;
+      matchedUniqueTokens++;
+    } else if (subTitle) {
+      score += 24;
+      matchedUniqueTokens++;
+    } else if (subArtist) {
+      score += 20;
+      matchedUniqueTokens++;
     }
   }
 
-  // Strongly penalize results that don't match any query token when user typed a specific song/artist
-  const isDiscoveryPhrase = /\b(trending|new|hits|chill|energy|focus|music|songs|top)\b/i.test(
-    query
-  );
-  if (!isDiscoveryPhrase && qTokens.length > 0 && matchedTokens === 0) {
-    score -= 65;
+  const totalUniqueTokens = qUnique.length;
+  const overlapRatio = totalUniqueTokens > 0 ? matchedUniqueTokens / totalUniqueTokens : 1;
+
+  // Exponential boost for full/near-full multi-word query coverage so 1-word partial matches never outrank
+  if (totalUniqueTokens >= 2) {
+    score += Math.round(Math.pow(overlapRatio, 2) * 140);
   }
 
-  // Small boost for full-length quality once title/artist matches cleanly
-  if (track.isFullLength && matchedTokens > 0) {
-    score += 10;
+  const discovery = isDiscoveryQuery(query);
+  if (!discovery && totalUniqueTokens >= 2 && matchedUniqueTokens <= 1) {
+    // Heavy penalty for single-word partial matches like "Sensei Gambheera" on a multi-word query
+    score -= 160;
+  } else if (!discovery && totalUniqueTokens > 0 && matchedUniqueTokens === 0) {
+    score -= 220;
   }
 
-  return score;
+  // Prefer full-length streams cleanly over 30s previews when relevance matches
+  if (track.isFullLength && matchedUniqueTokens > 0) {
+    score += track.source === 'jiosaavn' ? 28 : 24;
+  } else if (track.source === 'itunes') {
+    score -= 35;
+  }
+
+  return {
+    score,
+    matchedUniqueTokens,
+    totalUniqueTokens,
+    overlapRatio,
+  };
 }
 
 /**
- * Queries BOTH Global Catalog (iTunes) and JioSaavn full-length mirrors in parallel,
- * filters covers/tributes/karaoke, upgrades matching tracks to 320kbps full-length when available,
- * and ranks strictly by title + original artist relevance so global songs never get drowned out.
+ * Multi-Source Global Search: queries JioSaavn 320kbps mirrors, YouTube (Invidious + Piped +
+ * CORS-proxied ytInitialData HTML fallback), and iTunes global metadata in parallel.
+ * Enforces strict multi-word relevance scoring and prioritizes full-length tracks over 30s previews.
  */
 export async function searchFullLengthTracks(
   query: string,
@@ -474,8 +821,9 @@ export async function searchFullLengthTracks(
   const clean = query.trim();
   if (!clean) return [];
 
-  const [saavnOutcome, itunesOutcome] = await Promise.allSettled([
+  const [saavnOutcome, youtubeOutcome, itunesOutcome] = await Promise.allSettled([
     searchJioSaavnMirrors(clean, limit, signal),
+    searchYouTubeMultiSource(clean, Math.min(limit, 15), signal),
     searchItunesTracks(clean, limit, signal),
   ]);
 
@@ -484,6 +832,7 @@ export async function searchFullLengthTracks(
   }
 
   const saavnTracks = saavnOutcome.status === 'fulfilled' ? saavnOutcome.value : [];
+  const youtubeTracks = youtubeOutcome.status === 'fulfilled' ? youtubeOutcome.value : [];
   const rawItunesTracks = itunesOutcome.status === 'fulfilled' ? itunesOutcome.value : [];
 
   const cleanItunesTracks: Track[] = rawItunesTracks
@@ -495,56 +844,83 @@ export async function searchFullLengthTracks(
       isFullLength: false,
     }));
 
-  // Merge: for each clean iTunes original song, if JioSaavn has an exact matching original track
-  // (matching title AND primary artist), use the JioSaavn 320kbps full-length track cleanly.
-  const merged: Track[] = [];
-  const usedSaavnIds = new Set<string>();
+  // Build candidate pool: full-length JioSaavn + full-length YouTube first
+  const candidates: Track[] = [...saavnTracks];
+  for (const ytTrack of youtubeTracks) {
+    const dupSaavn = candidates.some((s) => isSameOriginalTrack(ytTrack, s));
+    if (!dupSaavn) {
+      candidates.push(ytTrack);
+    }
+  }
 
+  // Enrich matching full-length tracks with crisp iTunes artwork/genre if missing,
+  // and only include 30s iTunes previews if no full-length candidates match cleanly.
+  const remainingItunes: Track[] = [];
   for (const itTrack of cleanItunesTracks) {
-    const matchedSaavn = saavnTracks.find(
-      (sTrack) => !usedSaavnIds.has(sTrack.id) && isSameOriginalTrack(sTrack, itTrack)
-    );
-    if (matchedSaavn) {
-      usedSaavnIds.add(matchedSaavn.id);
-      merged.push({
-        ...matchedSaavn,
-        artwork: matchedSaavn.artwork || itTrack.artwork,
-        fallbackArtwork: itTrack.artwork || matchedSaavn.fallbackArtwork,
-        genre: itTrack.genre || matchedSaavn.genre,
-      });
+    const matchingFull = candidates.find((c) => isSameOriginalTrack(c, itTrack));
+    if (matchingFull) {
+      if (!matchingFull.artwork && itTrack.artwork) {
+        matchingFull.artwork = itTrack.artwork;
+      }
+      if (!matchingFull.fallbackArtwork && itTrack.artwork) {
+        matchingFull.fallbackArtwork = itTrack.artwork;
+      }
     } else {
-      merged.push(itTrack);
+      remainingItunes.push(itTrack);
     }
   }
 
-  // Add remaining valid JioSaavn tracks that weren't duplicates of iTunes results
-  for (const sTrack of saavnTracks) {
-    if (usedSaavnIds.has(sTrack.id)) continue;
-    const dupInMerged = merged.some((m) => isSameOriginalTrack(sTrack, m));
-    if (!dupInMerged) {
-      merged.push(sTrack);
+  // Score all full-length candidates strictly
+  const discovery = isDiscoveryQuery(clean);
+  const fullScored = candidates.map((track) => ({
+    track,
+    metrics: evaluateTrackRelevance(track, clean),
+  }));
+
+  const maxFullMatched = fullScored.reduce(
+    (max, item) => Math.max(max, item.metrics.matchedUniqueTokens),
+    0
+  );
+  const totalUnique = fullScored[0]?.metrics.totalUniqueTokens ?? uniqueTokens(tokenize(clean)).length;
+
+  // Hard filter on full-length candidates for specific multi-word queries
+  const filteredFull = fullScored.filter(({ metrics }) => {
+    if (discovery) return true;
+    if (totalUnique >= 2 && maxFullMatched >= 2) {
+      const minRequired = totalUnique >= 3 ? Math.ceil(totalUnique * 0.6) : 2;
+      return metrics.matchedUniqueTokens >= minRequired;
     }
-  }
+    if (totalUnique >= 1 && maxFullMatched >= 1) {
+      return metrics.matchedUniqueTokens >= 1;
+    }
+    return true;
+  });
 
-  // If neither JioSaavn nor iTunes returned anything (e.g. niche anime OST), try Piped mirrors
-  if (merged.length === 0) {
-    const pipedTracks = await searchPipedMirrors(clean, Math.min(limit, 5), signal);
-    if (pipedTracks.length > 0) return pipedTracks;
-  }
+  // Never surface 30s iTunes previews as primary search results if we have full-length matches
+  const useOnlyFullLength = filteredFull.length > 0;
+  const poolToRank = useOnlyFullLength
+    ? filteredFull
+    : remainingItunes
+        .map((track) => ({ track, metrics: evaluateTrackRelevance(track, clean) }))
+        .filter(({ metrics }) => {
+          if (discovery) return true;
+          if (metrics.totalUniqueTokens >= 2) {
+            return metrics.matchedUniqueTokens >= Math.min(2, metrics.totalUniqueTokens);
+          }
+          return true;
+        });
 
-  // Deduplicate by normalized (title + primary artist) and sort by strong title+artist relevance
+  const sorted = [...poolToRank].sort((a, b) => b.metrics.score - a.metrics.score);
+
   const finalSeen = new Set<string>();
-  const scored = merged
-    .map((track) => ({ track, score: scoreSearchRelevance(track, clean) }))
-    .sort((a, b) => b.score - a.score);
-
   const output: Track[] = [];
-  for (const { track, score } of scored) {
-    // Drop irrelevant noise when we already have strong matches
-    if (output.length >= 4 && score < 0) continue;
-    const key = `${normalizeForMatch(track.title)}::${normalizeForMatch(
-      extractPrimaryArtist(track.artist)
-    )}`;
+  for (const { track } of sorted) {
+    const key =
+      track.source === 'youtube' && track.videoId
+        ? `yt-${track.videoId}`
+        : `${normalizeForMatch(track.title)}::${normalizeForMatch(
+            extractPrimaryArtist(track.artist)
+          )}`;
     if (finalSeen.has(key)) continue;
     finalSeen.add(key);
     output.push(track);
@@ -555,15 +931,22 @@ export async function searchFullLengthTracks(
 }
 
 /**
- * Resolves a track's full-length 320 kbps stream when tapped (especially tracks discovered
- * via global iTunes search marked "30s Preview"). Strictly verifies BOTH title AND primary
- * artist to reject mismatched cover artists.
+ * Resolves a track's full-length playback source when tapped (upgrading 30s previews to
+ * JioSaavn 320 kbps or official YouTube full-length videoId). Strictly verifies title & relevance.
  */
 export async function resolveFullLengthTrack(
   track: Track,
   signal?: AbortSignal
 ): Promise<Track> {
   if (track.source === 'local') return track;
+  if (track.source === 'youtube' && track.videoId) {
+    return {
+      ...track,
+      qualityTag: 'YouTube • Full',
+      bitrateLabel: 'YOUTUBE • FULL',
+      isFullLength: true,
+    };
+  }
   if (track.isFullLength && track.source !== 'itunes' && track.audioUrl) {
     return track;
   }
@@ -575,12 +958,13 @@ export async function resolveFullLengthTrack(
   if (cached) {
     return {
       ...track,
+      videoId: cached.videoId,
       audioUrl: cached.audioUrl,
       duration: cached.duration || track.duration,
       artwork: track.artwork || cached.artwork,
       source: cached.source,
-      qualityTag: '320 kbps • Full',
-      bitrateLabel: '320 KBPS • FULL',
+      qualityTag: cached.source === 'youtube' ? 'YouTube • Full' : '320 kbps • Full',
+      bitrateLabel: cached.source === 'youtube' ? 'YOUTUBE • FULL' : '320 KBPS • FULL',
       isFullLength: true,
       language: track.language || cached.language,
       year: track.year || cached.year,
@@ -613,28 +997,29 @@ export async function resolveFullLengthTrack(
     if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
   }
 
-  // 2) Fallback: Piped full-length audio stream matching title + artist
+  // 2) Fallback: YouTube full-length track matching title + artist
   try {
-    const pipedCandidates = await searchPipedMirrors(`${strictQuery} official audio`, 5, signal);
-    const exactPiped =
-      pipedCandidates.find((c) => isSameOriginalTrack(c, track)) ||
-      pipedCandidates.find((c) => {
-        const cTitle = normalizeForMatch(c.title);
-        const tTitle = normalizeForMatch(track.title);
-        return Boolean(tTitle && cTitle.includes(tTitle));
+    const ytCandidates = await searchYouTubeMultiSource(`${strictQuery} official audio`, 6, signal);
+    const exactYt =
+      ytCandidates.find((c) => isSameOriginalTrack(c, track)) ||
+      ytCandidates.find((c) => {
+        const rel = evaluateTrackRelevance(c, strictQuery);
+        return rel.overlapRatio >= 0.6;
       });
 
-    if (exactPiped && exactPiped.audioUrl) {
-      resolvedTrackCache.set(cacheKey, exactPiped);
+    if (exactYt && exactYt.videoId) {
+      resolvedTrackCache.set(cacheKey, exactYt);
       return {
         ...track,
-        audioUrl: exactPiped.audioUrl,
-        duration: exactPiped.duration || track.duration,
-        artwork: track.artwork || exactPiped.artwork,
-        source: 'piped',
-        qualityTag: '320 kbps • Full',
-        bitrateLabel: '320 KBPS • FULL',
+        videoId: exactYt.videoId,
+        audioUrl: '',
+        duration: exactYt.duration || track.duration,
+        artwork: track.artwork || exactYt.artwork,
+        source: 'youtube',
+        qualityTag: 'YouTube • Full',
+        bitrateLabel: 'YOUTUBE • FULL',
         isFullLength: true,
+        externalUrl: exactYt.externalUrl,
       };
     }
   } catch (err) {
@@ -650,7 +1035,7 @@ export async function resolveFullLengthTrack(
 }
 
 /**
- * Fetches vibe-matched suggestions for a playing track from JioSaavn suggestions or artist/genre fallback.
+ * Fetches vibe-matched suggestions for a playing track from JioSaavn suggestions or multi-source search.
  */
 export async function fetchRelatedVibeTracks(
   track: Track,
@@ -679,7 +1064,10 @@ export async function fetchRelatedVibeTracks(
   }
 
   const primaryArtist = extractPrimaryArtist(track.artist);
-  const query = [primaryArtist, track.language || track.genre || ''].filter(Boolean).join(' ').trim();
+  const query =
+    primaryArtist && !/^youtube music$/i.test(primaryArtist)
+      ? `${primaryArtist} ${track.language || ''}`.trim()
+      : normalizeForMatch(track.title).split(' ').slice(0, 3).join(' ');
   if (!query) return [];
   const results = await searchFullLengthTracks(query, 12, signal);
   return results.filter((t) => t.id !== track.id);

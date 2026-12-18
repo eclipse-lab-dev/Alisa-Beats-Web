@@ -64,6 +64,7 @@ import {
   searchFullLengthTracks,
 } from './services/musicApi';
 import { DEFAULT_REMOTE_CONFIG, fetchRemoteAppConfig } from './services/remoteConfig';
+import { YT_STATE, YouTubeAudioController } from './services/youtubePlayer';
 import {
   buildDynamicHomePlan,
   createEmptyTasteProfile,
@@ -116,6 +117,7 @@ function readStorageJson<T>(key: string, fallback: T): T {
 function getQualityBadgeText(track: Track): string {
   if (track.qualityTag) return track.qualityTag;
   if (track.source === 'local') return 'Local Audio';
+  if (track.source === 'youtube') return 'YouTube • Full';
   if (track.isFullLength || track.source === 'jiosaavn' || track.source === 'piped') {
     return '320 kbps • Full';
   }
@@ -258,6 +260,9 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const ytHostRef = useRef<HTMLDivElement | null>(null);
+  const ytControllerRef = useRef<YouTubeAudioController | null>(null);
+  const activeEngineRef = useRef<'audio' | 'youtube'>('audio');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
@@ -267,6 +272,11 @@ export default function App() {
   queueRef.current = queue;
   const currentIndexRef = useRef<number>(currentIndex);
   currentIndexRef.current = currentIndex;
+  const repeatRef = useRef<RepeatMode>(repeat);
+  repeatRef.current = repeat;
+  const volumeRef = useRef<number>(volume);
+  volumeRef.current = volume;
+  const handleNextRef = useRef<() => void>(() => {});
   const playedIdsRef = useRef<Set<string>>(new Set(initialTrack ? [initialTrack.id] : []));
   const isFetchingRelatedRef = useRef<boolean>(false);
   const pushedHistoryCountRef = useRef(0);
@@ -735,6 +745,43 @@ export default function App() {
     setTopMixes(plan.topMixes);
   }, [tasteProfile, recentPlays, favorites]);
 
+  const engageTrackEngine = useCallback((targetTrack: Track, resumeOffset = 0) => {
+    const audio = audioRef.current;
+    const yt = ytControllerRef.current;
+
+    if (targetTrack.source === 'youtube' && targetTrack.videoId) {
+      activeEngineRef.current = 'youtube';
+      if (audio) {
+        audio.pause();
+      }
+      if (yt) {
+        yt.setVolume(volumeRef.current);
+        yt.loadAndPlay(targetTrack.videoId, resumeOffset);
+      }
+      return;
+    }
+
+    activeEngineRef.current = 'audio';
+    yt?.pause();
+    if (audio) {
+      audio.src = targetTrack.audioUrl || getAmbientFallbackAudioUrl(1);
+      audio.load();
+      if (resumeOffset > 0.5) {
+        const restorePos = () => {
+          if (resumeOffset < (audio.duration || 999)) {
+            audio.currentTime = resumeOffset;
+          }
+        };
+        audio.addEventListener('loadedmetadata', restorePos, { once: true });
+      }
+      audio.play().catch(() => {
+        audio.src = getAmbientFallbackAudioUrl(1);
+        audio.load();
+        audio.play().catch(() => setIsPlaying(false));
+      });
+    }
+  }, []);
+
   // Internal helper: plays track at targetIndex inside an already-ordered deduplicated queue.
   // Never re-sorts or re-inserts previously played tracks, preventing any 2-song ping-pong loop.
   const startPlaybackAt = useCallback(
@@ -743,16 +790,7 @@ export default function App() {
       playedIdsRef.current.add(track.id);
       currentIndexRef.current = targetIndex;
 
-      const audio = audioRef.current;
-      if (audio) {
-        audio.src = track.audioUrl || getAmbientFallbackAudioUrl(1);
-        audio.load();
-        audio.play().catch(() => {
-          audio.src = getAmbientFallbackAudioUrl(1);
-          audio.load();
-          audio.play().catch(() => setIsPlaying(false));
-        });
-      }
+      engageTrackEngine(track, 0);
 
       setCurrentIndex(targetIndex);
       setCurrentTrack(track);
@@ -761,12 +799,18 @@ export default function App() {
       setIsPlaying(true);
       recordRecentPlay(track);
 
-      // Resolve full-length 320 kbps stream on demand if currently a 30s preview
-      if (track.source !== 'local' && (!track.isFullLength || track.source === 'itunes')) {
+      // Resolve full-length stream on demand if currently a 30s preview (JioSaavn 320kbps or YouTube full-length)
+      if (
+        track.source !== 'local' &&
+        track.source !== 'youtube' &&
+        (!track.isFullLength || track.source === 'itunes')
+      ) {
         void resolveFullLengthTrack(track)
           .then((resolved) => {
             if (activeTrackIdRef.current !== track.id) return;
-            if (resolved.isFullLength && resolved.audioUrl && resolved.audioUrl !== track.audioUrl) {
+            const upgradedToYoutube = resolved.source === 'youtube' && Boolean(resolved.videoId);
+            const upgradedToAudio = Boolean(resolved.audioUrl && resolved.audioUrl !== track.audioUrl);
+            if (resolved.isFullLength && (upgradedToYoutube || upgradedToAudio)) {
               setCurrentTrack(resolved);
               setDuration(resolved.duration || track.duration);
               setSearchResults((prev) =>
@@ -776,23 +820,15 @@ export default function App() {
                 prev.map((item) => (item.id === track.id ? resolved : item))
               );
 
-              const currentAudio = audioRef.current;
-              if (currentAudio) {
+              if (isPlayingRef.current) {
+                const currentAudio = audioRef.current;
                 const resumeOffset =
-                  Number.isFinite(currentAudio.currentTime) && currentAudio.currentTime < 28
+                  currentAudio &&
+                  Number.isFinite(currentAudio.currentTime) &&
+                  currentAudio.currentTime < 28
                     ? currentAudio.currentTime
                     : 0;
-                currentAudio.src = resolved.audioUrl;
-                currentAudio.load();
-                const restorePos = () => {
-                  if (resumeOffset > 0.5 && resumeOffset < (currentAudio.duration || 999)) {
-                    currentAudio.currentTime = resumeOffset;
-                  }
-                };
-                currentAudio.addEventListener('loadedmetadata', restorePos, { once: true });
-                if (isPlayingRef.current) {
-                  currentAudio.play().catch(() => undefined);
-                }
+                engageTrackEngine(resolved, resumeOffset);
               }
             }
           })
@@ -820,7 +856,7 @@ export default function App() {
           });
       }
     },
-    [recordRecentPlay]
+    [engageTrackEngine, recordRecentPlay]
   );
 
   // Core Play Track Handler when user explicitly taps a track or list:
@@ -857,8 +893,32 @@ export default function App() {
   );
 
   const togglePlayPause = useCallback(() => {
+    if (!currentTrack) return;
+
+    if (currentTrack.source === 'youtube' && currentTrack.videoId) {
+      const yt = ytControllerRef.current;
+      audioRef.current?.pause();
+      activeEngineRef.current = 'youtube';
+
+      if (isPlaying) {
+        yt?.pause();
+        setIsPlaying(false);
+      } else {
+        yt?.setVolume(volumeRef.current);
+        if ((yt?.getDuration() || 0) > 0) {
+          yt?.play();
+        } else {
+          yt?.loadAndPlay(currentTrack.videoId, currentTime);
+        }
+        setIsPlaying(true);
+      }
+      return;
+    }
+
     const audio = audioRef.current;
-    if (!audio || !currentTrack) return;
+    if (!audio) return;
+    ytControllerRef.current?.pause();
+    activeEngineRef.current = 'audio';
 
     if (isPlaying) {
       audio.pause();
@@ -877,15 +937,21 @@ export default function App() {
           audio.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
         });
     }
-  }, [isPlaying, currentTrack]);
+  }, [isPlaying, currentTrack, currentTime]);
 
   const handleNext = useCallback(() => {
     const activeQueue = queueRef.current;
     if (activeQueue.length === 0 || !currentTrack) return;
 
-    if (repeat === 'one' && audioRef.current) {
-      audioRef.current.currentTime = 0;
-      audioRef.current.play().catch(() => undefined);
+    if (repeat === 'one') {
+      setCurrentTime(0);
+      if (activeEngineRef.current === 'youtube' && currentTrack.videoId) {
+        ytControllerRef.current?.seekTo(0);
+        ytControllerRef.current?.play();
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = 0;
+        audioRef.current.play().catch(() => undefined);
+      }
       return;
     }
 
@@ -947,10 +1013,19 @@ export default function App() {
     }
   }, [repeat, shuffle, currentTrack, startPlaybackAt]);
 
+  handleNextRef.current = handleNext;
+
   const handlePrev = useCallback(() => {
-    const audio = audioRef.current;
-    if (audio && audio.currentTime > 3) {
-      audio.currentTime = 0;
+    const activePos =
+      activeEngineRef.current === 'youtube'
+        ? ytControllerRef.current?.getCurrentTime() || 0
+        : audioRef.current?.currentTime || 0;
+    if (activePos > 3) {
+      if (activeEngineRef.current === 'youtube') {
+        ytControllerRef.current?.seekTo(0);
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = 0;
+      }
       setCurrentTime(0);
       return;
     }
@@ -972,19 +1047,26 @@ export default function App() {
   }, [currentTrack, repeat, startPlaybackAt]);
 
   const handleSeek = useCallback((time: number) => {
+    const clamped = Math.max(0, time);
+    setCurrentTime(clamped);
+    if (activeEngineRef.current === 'youtube') {
+      ytControllerRef.current?.seekTo(clamped);
+      return;
+    }
     const audio = audioRef.current;
-    setCurrentTime(time);
     if (audio && Number.isFinite(audio.duration) && audio.duration > 0) {
-      audio.currentTime = Math.min(Math.max(0, time), audio.duration);
+      audio.currentTime = Math.min(clamped, audio.duration);
     }
   }, []);
 
   const handleVolumeChange = useCallback((val: number) => {
     const clamped = Math.min(1, Math.max(0, val));
     setVolume(clamped);
+    volumeRef.current = clamped;
     if (audioRef.current) {
       audioRef.current.volume = clamped;
     }
+    ytControllerRef.current?.setVolume(clamped);
   }, []);
 
   const handleShuffleAll = useCallback(() => {
@@ -1037,14 +1119,75 @@ export default function App() {
     [catalog, isOnline, playTrack]
   );
 
-  // Sync audio element volume & events
+  // Initialize official YouTube IFrame API controller & 250ms playback progress polling
+  useEffect(() => {
+    const controller = new YouTubeAudioController({
+      onStateChange: (state, player) => {
+        if (activeEngineRef.current !== 'youtube') return;
+        if (state === YT_STATE.PLAYING) {
+          const ytDuration = player.getDuration();
+          if (Number.isFinite(ytDuration) && ytDuration > 0) {
+            setDuration(ytDuration);
+          }
+          setIsPlaying(true);
+        } else if (state === YT_STATE.PAUSED) {
+          setIsPlaying(false);
+        } else if (state === YT_STATE.ENDED) {
+          if (repeatRef.current === 'one') {
+            player.seekTo(0, true);
+            player.playVideo();
+          } else {
+            handleNextRef.current();
+          }
+        }
+      },
+      onError: () => {
+        if (activeEngineRef.current !== 'youtube') return;
+        showToast('Stream unavailable on this video — trying next track');
+        if (queueRef.current.length > 1) {
+          handleNextRef.current();
+        } else {
+          setIsPlaying(false);
+        }
+      },
+    });
+    controller.attachContainer(ytHostRef.current);
+    controller.setVolume(volumeRef.current);
+    ytControllerRef.current = controller;
+    void controller.ensureReady().catch(() => undefined);
+
+    return () => {
+      controller.destroy();
+      ytControllerRef.current = null;
+    };
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    const pollId = window.setInterval(() => {
+      if (activeEngineRef.current !== 'youtube') return;
+      const yt = ytControllerRef.current;
+      if (!yt) return;
+      const t = yt.getCurrentTime();
+      const d = yt.getDuration();
+      if (Number.isFinite(t) && t >= 0) setCurrentTime(t);
+      if (Number.isFinite(d) && d > 0) setDuration(d);
+    }, 250);
+    return () => window.clearInterval(pollId);
+  }, [isPlaying]);
+
+  // Sync audio element volume & events (guarded so inactive engine never leaks events)
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     audio.volume = volume;
 
-    const onTimeUpdate = () => setCurrentTime(audio.currentTime || 0);
+    const onTimeUpdate = () => {
+      if (activeEngineRef.current !== 'audio') return;
+      setCurrentTime(audio.currentTime || 0);
+    };
     const onLoadedMeta = () => {
+      if (activeEngineRef.current !== 'audio') return;
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setDuration(audio.duration);
       } else if (currentTrack) {
@@ -1052,6 +1195,7 @@ export default function App() {
       }
     };
     const onEnded = () => {
+      if (activeEngineRef.current !== 'audio') return;
       if (repeat === 'one') {
         audio.currentTime = 0;
         audio.play().catch(() => undefined);
@@ -1060,6 +1204,7 @@ export default function App() {
       }
     };
     const onError = () => {
+      if (activeEngineRef.current !== 'audio') return;
       if (isPlayingRef.current) {
         const fallback = getAmbientFallbackAudioUrl(1);
         if (audio.src !== fallback) {
@@ -1455,8 +1600,13 @@ export default function App() {
       <TapRippleLayer />
       <SplashOverlay visible={showSplash} onFinish={() => setShowSplash(false)} />
 
-      {/* Hidden HTML5 Audio Engine & Local File Input */}
+      {/* Hidden Dual Playback Engines (HTML5 Audio + Official YouTube IFrame Host) & Local File Input */}
       <audio ref={audioRef} preload="metadata" />
+      <div
+        ref={ytHostRef}
+        aria-hidden="true"
+        className="fixed -left-[9999px] top-0 w-[200px] h-[200px] opacity-0 pointer-events-none overflow-hidden"
+      />
       <input
         ref={fileInputRef}
         type="file"

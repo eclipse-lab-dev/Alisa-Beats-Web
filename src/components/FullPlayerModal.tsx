@@ -149,9 +149,11 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             {activeTrack.qualityTag ||
               (activeTrack.source === 'local'
                 ? 'Local Audio'
-                : activeTrack.isFullLength
-                  ? '320 kbps • Full'
-                  : '30s Preview')}
+                : activeTrack.source === 'youtube'
+                  ? 'YouTube • Full'
+                  : activeTrack.isFullLength
+                    ? '320 kbps • Full'
+                    : '30s Preview')}
           </p>
           <p className="text-xs text-slate-400 truncate max-w-[220px] sm:max-w-md">
             {activeTrack.album}
