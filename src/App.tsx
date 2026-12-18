@@ -38,14 +38,22 @@ import {
   ARTWORK_ASSETS,
   CURATED_TRACKS,
   HERO_BANNER_IMAGE,
-  QUICK_MIXES,
   SIDEBAR_PLAYLISTS,
-  TOP_MIXES,
 } from './data/curatedTracks';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
-import { hydrateCuratedTracks, searchItunesTracks } from './services/itunesApi';
 import { fetchSyncedLyrics, getAmbientLyricsFallback } from './services/lyricsService';
+import { fetchRelatedVibeTracks, searchFullLengthTracks } from './services/musicApi';
 import { DEFAULT_REMOTE_CONFIG, fetchRemoteAppConfig } from './services/remoteConfig';
+import {
+  buildDynamicHomePlan,
+  createEmptyTasteProfile,
+  loadTasteProfile,
+  recordLikeInTaste,
+  recordPlayInTaste,
+  recordSearchInTaste,
+  saveTasteProfile,
+  sortQueueByVibe,
+} from './services/tasteEngine';
 import type {
   AudioQuality,
   LyricLine,
@@ -54,6 +62,7 @@ import type {
   RecentPlayEntry,
   RemoteAppConfig,
   RepeatMode,
+  TasteProfile,
   Track,
 } from './types/music';
 import { getAmbientFallbackAudioUrl } from './utils/audioFallback';
@@ -76,16 +85,13 @@ function readStorageJson<T>(key: string, fallback: T): T {
   }
 }
 
-function getInitialRecent(tracks: Track[]): RecentPlayEntry[] {
-  const saved = readStorageJson<RecentPlayEntry[]>(STORAGE_KEYS.RECENT, []);
-  if (Array.isArray(saved) && saved.length > 0) return saved;
-  const now = Date.now();
-  return [
-    { track: tracks[0], playedAt: now - 2 * 60 * 1000 },
-    { track: tracks[2], playedAt: now - 8 * 60 * 1000 },
-    { track: tracks[4], playedAt: now - 21 * 60 * 1000 },
-    { track: tracks[1], playedAt: now - 44 * 60 * 1000 },
-  ];
+function getQualityBadgeText(track: Track): string {
+  if (track.qualityTag) return track.qualityTag;
+  if (track.source === 'local') return 'Local Audio';
+  if (track.isFullLength || track.source === 'jiosaavn' || track.source === 'piped') {
+    return '320 kbps • Full';
+  }
+  return '30s Preview';
 }
 
 function parseLocalFilename(fileName: string): { title: string; artist: string } {
@@ -129,8 +135,35 @@ export default function App() {
   const { isInstallable, isInstalled, isIOS, install: installPWA } = usePWAInstall();
   const isOnline = useOnlineStatus();
 
-  // Catalog & Navigation
-  const [catalog, setCatalog] = useState<Track[]>(CURATED_TRACKS);
+  // Library & Guest Taste Preferences (zero hardcoded default songs)
+  const [displayName, setDisplayName] = useState<string>(
+    () => localStorage.getItem(STORAGE_KEYS.DISPLAY_NAME) || 'Alisa Listener'
+  );
+  const [audioQuality, setAudioQuality] = useState<AudioQuality>(
+    () => (localStorage.getItem(STORAGE_KEYS.QUALITY) as AudioQuality) || '320kbps'
+  );
+  const [favorites, setFavorites] = useState<Track[]>(() =>
+    readStorageJson<Track[]>(STORAGE_KEYS.FAVORITES, [])
+  );
+  const [localTracks, setLocalTracks] = useState<Track[]>([]);
+  const [recentPlays, setRecentPlays] = useState<RecentPlayEntry[]>(() =>
+    readStorageJson<RecentPlayEntry[]>(STORAGE_KEYS.RECENT, [])
+  );
+  const [tasteProfile, setTasteProfile] = useState<TasteProfile>(() => loadTasteProfile());
+  const [relativeNow, setRelativeNow] = useState(() => Date.now());
+
+  // Dynamic Home & Catalog State
+  const initialPlan = useMemo(
+    () => buildDynamicHomePlan(tasteProfile, recentPlays, favorites),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+  const [quickMixes, setQuickMixes] = useState<MixCollection[]>(initialPlan.quickMixes);
+  const [topMixes, setTopMixes] = useState<MixCollection[]>(initialPlan.topMixes);
+  const [catalog, setCatalog] = useState<Track[]>([]);
+  const [liveChartTracks, setLiveChartTracks] = useState<Track[]>([]);
+  const [liveNewReleases, setLiveNewReleases] = useState<Track[]>([]);
+  const [isHomeLoading, setIsHomeLoading] = useState<boolean>(true);
   const [navSection, setNavSection] = useState<NavSection>('overview');
   const [activePlaylistId, setActivePlaylistId] = useState<string>('all');
   const [chartTab, setChartTab] = useState<'global' | 'new'>('global');
@@ -142,35 +175,22 @@ export default function App() {
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
 
-  // Library & Preferences
-  const [displayName, setDisplayName] = useState<string>(
-    () => localStorage.getItem(STORAGE_KEYS.DISPLAY_NAME) || 'Alisa Listener'
+  // Audio Playback State (starts from returning user's history or null until dynamic load)
+  const initialTrack = recentPlays[0]?.track || favorites[0] || null;
+  const [queue, setQueue] = useState<Track[]>(() =>
+    initialTrack ? [initialTrack] : []
   );
-  const [audioQuality, setAudioQuality] = useState<AudioQuality>(
-    () => (localStorage.getItem(STORAGE_KEYS.QUALITY) as AudioQuality) || '320kbps'
-  );
-  const [favorites, setFavorites] = useState<Track[]>(() =>
-    readStorageJson<Track[]>(STORAGE_KEYS.FAVORITES, [CURATED_TRACKS[0], CURATED_TRACKS[2]])
-  );
-  const [localTracks, setLocalTracks] = useState<Track[]>([]);
-  const [recentPlays, setRecentPlays] = useState<RecentPlayEntry[]>(() =>
-    getInitialRecent(CURATED_TRACKS)
-  );
-  const [relativeNow, setRelativeNow] = useState(() => Date.now());
-
-  // Audio Playback State
-  const [queue, setQueue] = useState<Track[]>(CURATED_TRACKS);
-  const [currentTrack, setCurrentTrack] = useState<Track>(CURATED_TRACKS[0]);
+  const [currentTrack, setCurrentTrack] = useState<Track | null>(initialTrack);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(CURATED_TRACKS[0].duration);
+  const [duration, setDuration] = useState(initialTrack?.duration || 0);
   const [volume, setVolume] = useState(0.82);
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>('off');
 
   // Synced Lyrics State
   const [lyrics, setLyrics] = useState<LyricLine[]>(() =>
-    getAmbientLyricsFallback(CURATED_TRACKS[0].title, CURATED_TRACKS[0].artist)
+    initialTrack ? getAmbientLyricsFallback(initialTrack.title, initialTrack.artist) : []
   );
   const [lyricsLoading, setLyricsLoading] = useState(false);
 
@@ -215,23 +235,97 @@ export default function App() {
     };
   }, []);
 
-  // Hydrate curated catalog with live iTunes preview streams & artwork when online
+  // Dynamic First-Open & Personalized Home Feed Hydration (no hardcoded default first song)
   useEffect(() => {
     let active = true;
-    hydrateCuratedTracks(CURATED_TRACKS).then((hydrated) => {
-      if (!active) return;
-      setCatalog(hydrated);
-      setQueue((prev) =>
-        prev.map((item) => hydrated.find((h) => h.id === item.id) || item)
-      );
-      setCurrentTrack((prev) => {
-        const match = hydrated.find((h) => h.id === prev.id);
-        return match && !isPlayingRef.current ? match : prev;
-      });
-    });
+    const controller = new AbortController();
+
+    async function loadDynamicHome() {
+      setIsHomeLoading(true);
+      const plan = buildDynamicHomePlan(tasteProfile, recentPlays, favorites);
+      setQuickMixes(plan.quickMixes);
+      setTopMixes(plan.topMixes);
+
+      try {
+        const [heroPool, chartPool, releasePool] = await Promise.all([
+          searchFullLengthTracks(plan.heroSeedQuery, 15, controller.signal).catch(() => []),
+          searchFullLengthTracks(plan.chartQuery, 12, controller.signal).catch(() => []),
+          searchFullLengthTracks(plan.newReleaseQuery, 12, controller.signal).catch(() => []),
+        ]);
+
+        if (!active) return;
+
+        const combined: Track[] = [];
+        const seen = new Set<string>();
+        for (const t of [...heroPool, ...chartPool, ...releasePool]) {
+          if (!seen.has(t.id)) {
+            seen.add(t.id);
+            combined.push(t);
+          }
+        }
+
+        const effectiveCatalog =
+          combined.length > 0
+            ? combined
+            : [...CURATED_TRACKS].sort(() => Math.random() - 0.5);
+
+        setCatalog(effectiveCatalog);
+        setLiveChartTracks(chartPool.length > 0 ? chartPool.slice(0, 7) : effectiveCatalog.slice(0, 7));
+        setLiveNewReleases(releasePool.length > 0 ? releasePool : effectiveCatalog);
+
+        // Update mix artwork dynamically from live results
+        setQuickMixes((prev) =>
+          prev.map((m, i) => ({
+            ...m,
+            artwork: effectiveCatalog[i % effectiveCatalog.length]?.artwork || m.artwork,
+          }))
+        );
+        setTopMixes((prev) =>
+          prev.map((m, i) => ({
+            ...m,
+            artwork:
+              effectiveCatalog[(i + 3) % effectiveCatalog.length]?.artwork || m.artwork,
+          }))
+        );
+
+        // Pick randomized fresh featured track from top results if none playing yet
+        if (!isPlayingRef.current) {
+          const topWindow = heroPool.slice(0, Math.min(6, heroPool.length));
+          const freshPick =
+            topWindow.length > 0
+              ? topWindow[Math.floor(Math.random() * topWindow.length)]
+              : effectiveCatalog[Math.floor(Math.random() * effectiveCatalog.length)];
+
+          if (freshPick) {
+            setCurrentTrack((prev) => prev || freshPick);
+            setDuration((prevDur) => (prevDur > 0 ? prevDur : freshPick.duration));
+            setQueue((prevQueue) =>
+              prevQueue.length > 1
+                ? prevQueue
+                : sortQueueByVibe(freshPick, effectiveCatalog)
+            );
+          }
+        }
+      } catch {
+        if (!active) return;
+        const offlineShuffled = [...CURATED_TRACKS].sort(() => Math.random() - 0.5);
+        setCatalog(offlineShuffled);
+        setLiveChartTracks(offlineShuffled.slice(0, 7));
+        setLiveNewReleases(offlineShuffled);
+        setCurrentTrack((prev) => prev || offlineShuffled[0]);
+        setQueue((prev) => (prev.length > 0 ? prev : offlineShuffled));
+      } finally {
+        if (active) setIsHomeLoading(false);
+      }
+    }
+
+    void loadDynamicHome();
     return () => {
       active = false;
+      controller.abort();
     };
+    // Run once on initial boot
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Persist user preferences & library
@@ -268,7 +362,7 @@ export default function App() {
     }
   }, [recentPlays]);
 
-  // Live iTunes Search API debounced query
+  // Live Full-Length Search API debounced query + guest taste search learning
   useEffect(() => {
     const trimmed = searchQuery.trim();
     if (!trimmed) {
@@ -284,8 +378,23 @@ export default function App() {
 
     const timer = window.setTimeout(async () => {
       try {
-        const results = await searchItunesTracks(trimmed, 20, controller.signal);
-        setSearchResults(results);
+        setTasteProfile((prev) => recordSearchInTaste(prev, trimmed));
+        const results = await searchFullLengthTracks(trimmed, 20, controller.signal);
+        if (results.length > 0) {
+          setSearchResults(results);
+        } else {
+          const lower = trimmed.toLowerCase();
+          const localMatches = [...localTracks, ...catalog].filter(
+            (t) =>
+              t.title.toLowerCase().includes(lower) ||
+              t.artist.toLowerCase().includes(lower) ||
+              t.album.toLowerCase().includes(lower)
+          );
+          setSearchResults(localMatches);
+          if (localMatches.length === 0) {
+            setSearchError('No matching tracks found for that search.');
+          }
+        }
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
         const lower = trimmed.toLowerCase();
@@ -310,9 +419,9 @@ export default function App() {
     };
   }, [searchQuery, catalog, localTracks]);
 
-  // Fetch synced lyrics whenever track changes
+  // Fetch synced lyrics whenever current track changes
   useEffect(() => {
-    if (!remoteConfig.features.lyrics_enabled) {
+    if (!currentTrack || !remoteConfig.features.lyrics_enabled) {
       setLyrics([]);
       return;
     }
@@ -332,46 +441,77 @@ export default function App() {
       });
 
     return () => controller.abort();
-  }, [currentTrack.id, currentTrack.title, currentTrack.artist, currentTrack.duration, remoteConfig.features.lyrics_enabled]);
+  }, [
+    currentTrack?.id,
+    currentTrack?.title,
+    currentTrack?.artist,
+    currentTrack?.duration,
+    remoteConfig.features.lyrics_enabled,
+  ]);
 
-  // Record track play in Recent Played
+  // Record track play in Recent Played & Taste Profile
   const recordRecentPlay = useCallback((track: Track) => {
     setRecentPlays((prev) => {
       const filtered = prev.filter((item) => item.track.id !== track.id);
       return [{ track, playedAt: Date.now() }, ...filtered].slice(0, 12);
     });
+    setTasteProfile((prev) => recordPlayInTaste(prev, track));
   }, []);
 
-  // Core Play Track Handler
+  // Dynamically refresh personalized Quick Mixes & Top Mixes when taste evolves
+  useEffect(() => {
+    if (tasteProfile.playCount === 0 && favorites.length === 0) return;
+    const plan = buildDynamicHomePlan(tasteProfile, recentPlays, favorites);
+    setQuickMixes(plan.quickMixes);
+    setTopMixes(plan.topMixes);
+  }, [tasteProfile, recentPlays, favorites]);
+
+  // Core Play Track Handler (loads & plays synchronously + builds vibe-matched Up Next queue)
   const playTrack = useCallback(
     (track: Track, customQueue?: Track[]) => {
-      if (customQueue && customQueue.length > 0) {
-        setQueue(customQueue);
-      } else {
-        setQueue((prev) => (prev.some((t) => t.id === track.id) ? prev : [track, ...prev]));
-      }
-      setCurrentTrack(track);
-      setCurrentTime(0);
-      setIsPlaying(true);
-      recordRecentPlay(track);
-
       const audio = audioRef.current;
       if (audio) {
         audio.src = track.audioUrl || getAmbientFallbackAudioUrl(1);
         audio.load();
         audio.play().catch(() => {
-          // Fallback to ambient WAV if browser blocks/fails remote stream
           audio.src = getAmbientFallbackAudioUrl(1);
+          audio.load();
           audio.play().catch(() => setIsPlaying(false));
         });
       }
+
+      const basePool =
+        customQueue && customQueue.length > 0
+          ? customQueue
+          : [...catalog, ...liveChartTracks, ...liveNewReleases, ...queue];
+      const vibeQueue = sortQueueByVibe(track, basePool);
+
+      setQueue(vibeQueue);
+      setCurrentTrack(track);
+      setCurrentTime(0);
+      setDuration(track.duration || 210);
+      setIsPlaying(true);
+      recordRecentPlay(track);
+
+      // Asynchronously fetch live vibe-matched related songs for seamless Up Next
+      if (track.source !== 'local') {
+        void fetchRelatedVibeTracks(track)
+          .then((related) => {
+            if (related.length === 0) return;
+            setQueue((prev) => {
+              const merged = sortQueueByVibe(track, [...prev, ...related]);
+              return merged;
+            });
+          })
+          .catch(() => undefined);
+      }
     },
-    [recordRecentPlay]
+    [catalog, liveChartTracks, liveNewReleases, queue, recordRecentPlay]
   );
 
   const togglePlayPause = useCallback(() => {
     const audio = audioRef.current;
-    if (!audio) return;
+    if (!audio || !currentTrack) return;
 
     if (isPlaying) {
       audio.pause();
@@ -379,19 +519,21 @@ export default function App() {
     } else {
       if (!audio.src) {
         audio.src = currentTrack.audioUrl || getAmbientFallbackAudioUrl(1);
+        audio.load();
       }
       audio
         .play()
         .then(() => setIsPlaying(true))
         .catch(() => {
           audio.src = getAmbientFallbackAudioUrl(1);
+          audio.load();
           audio.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
         });
     }
-  }, [isPlaying, currentTrack.audioUrl]);
+  }, [isPlaying, currentTrack]);
 
   const handleNext = useCallback(() => {
-    if (queue.length === 0) return;
+    if (queue.length === 0 || !currentTrack) return;
     if (repeat === 'one' && audioRef.current) {
       audioRef.current.currentTime = 0;
       audioRef.current.play().catch(() => undefined);
@@ -400,13 +542,13 @@ export default function App() {
     if (shuffle && queue.length > 1) {
       const candidates = queue.filter((t) => t.id !== currentTrack.id);
       const next = candidates[Math.floor(Math.random() * candidates.length)];
-      if (next) playTrack(next);
+      if (next) playTrack(next, queue);
       return;
     }
     const idx = queue.findIndex((t) => t.id === currentTrack.id);
     const nextIdx = idx === -1 ? 0 : (idx + 1) % queue.length;
-    playTrack(queue[nextIdx]);
-  }, [queue, repeat, shuffle, currentTrack.id, playTrack]);
+    playTrack(queue[nextIdx], queue);
+  }, [queue, repeat, shuffle, currentTrack, playTrack]);
 
   const handlePrev = useCallback(() => {
     const audio = audioRef.current;
@@ -415,11 +557,11 @@ export default function App() {
       setCurrentTime(0);
       return;
     }
-    if (queue.length === 0) return;
+    if (queue.length === 0 || !currentTrack) return;
     const idx = queue.findIndex((t) => t.id === currentTrack.id);
     const prevIdx = idx <= 0 ? queue.length - 1 : idx - 1;
-    playTrack(queue[prevIdx]);
-  }, [queue, currentTrack.id, playTrack]);
+    playTrack(queue[prevIdx], queue);
+  }, [queue, currentTrack, playTrack]);
 
   const handleSeek = useCallback((time: number) => {
     const audio = audioRef.current;
@@ -443,27 +585,36 @@ export default function App() {
     const shuffled = [...pool].sort(() => Math.random() - 0.5);
     setShuffle(true);
     playTrack(shuffled[0], shuffled);
-    showToast('Shuffling all tracks');
+    showToast('Shuffling full-length mix');
   }, [localTracks, catalog, playTrack, showToast]);
 
   const handlePlayMix = useCallback(
     async (mix: MixCollection) => {
-      const localMatches = mix.trackIds
-        .map((id) => catalog.find((t) => t.id === id))
-        .filter((t): t is Track => Boolean(t));
-
-      if (localMatches.length > 0) {
-        playTrack(localMatches[0], localMatches);
+      // Immediately start audio synchronously if we have a matching catalog track so mobile autoplay stays unlocked
+      const matchingCatalog = catalog.filter(
+        (t) =>
+          mix.searchQuery &&
+          (t.artist.toLowerCase().includes(mix.searchQuery.toLowerCase()) ||
+            t.language?.toLowerCase().includes(mix.searchQuery.toLowerCase()))
+      );
+      if (matchingCatalog.length > 0) {
+        playTrack(matchingCatalog[0], matchingCatalog);
+      } else if (catalog.length > 0) {
+        playTrack(catalog[0], catalog);
       }
 
       if (isOnline && mix.searchQuery) {
         try {
-          const live = await searchItunesTracks(mix.searchQuery, 10);
+          const live = await searchFullLengthTracks(mix.searchQuery, 15);
           if (live.length > 0) {
+            setCatalog((prev) => {
+              const seen = new Set(live.map((l) => l.id));
+              return [...live, ...prev.filter((p) => !seen.has(p.id))].slice(0, 40);
+            });
             playTrack(live[0], live);
           }
         } catch {
-          // Already started local curated mix
+          // Keep fallback mix playing
         }
       }
     },
@@ -480,7 +631,7 @@ export default function App() {
     const onLoadedMeta = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setDuration(audio.duration);
-      } else {
+      } else if (currentTrack) {
         setDuration(currentTrack.duration || 30);
       }
     };
@@ -497,6 +648,7 @@ export default function App() {
         const fallback = getAmbientFallbackAudioUrl(1);
         if (audio.src !== fallback) {
           audio.src = fallback;
+          audio.load();
           audio.play().catch(() => setIsPlaying(false));
         }
       }
@@ -513,11 +665,11 @@ export default function App() {
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('error', onError);
     };
-  }, [volume, repeat, handleNext, currentTrack.duration]);
+  }, [volume, repeat, handleNext, currentTrack]);
 
   // MediaSession API integration
   useEffect(() => {
-    if (!('mediaSession' in navigator)) return;
+    if (!('mediaSession' in navigator) || !currentTrack) return;
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
         title: currentTrack.title,
@@ -561,7 +713,9 @@ export default function App() {
         audioUrl: objectUrl,
         source: 'local',
         genre: 'Local Audio',
-        bitrateLabel: 'LOCAL LOSSLESS',
+        bitrateLabel: 'LOCAL AUDIO',
+        qualityTag: 'Local Audio',
+        isFullLength: true,
       });
     }
 
@@ -577,6 +731,7 @@ export default function App() {
 
   const toggleFavorite = useCallback(
     (track: Track) => {
+      const isAlreadyFav = favorites.some((t) => t.id === track.id);
       setFavorites((prev) => {
         const exists = prev.some((t) => t.id === track.id);
         if (exists) {
@@ -586,8 +741,9 @@ export default function App() {
         showToast(`Saved "${track.title}" to favorites`);
         return [track, ...prev];
       });
+      setTasteProfile((prev) => recordLikeInTaste(prev, track, !isAlreadyFav));
     },
-    [showToast]
+    [favorites, showToast]
   );
 
   const handleCopyTrackLink = useCallback(
@@ -637,19 +793,17 @@ export default function App() {
     }));
   }, [lyrics, activeLyricIndex]);
 
-  // Derived lists
+  // Derived lists from dynamic live feed
   const chartTracks = useMemo(() => {
     if (chartTab === 'new') {
-      const filtered = catalog.filter((t) => t.isNew);
-      return filtered.length > 0 ? filtered : catalog.slice(0, 6);
+      return (liveNewReleases.length > 0 ? liveNewReleases : catalog).slice(0, 7);
     }
-    return catalog.slice(0, 7);
-  }, [catalog, chartTab]);
+    return (liveChartTracks.length > 0 ? liveChartTracks : catalog).slice(0, 7);
+  }, [catalog, liveChartTracks, liveNewReleases, chartTab]);
 
   const newReleaseTracks = useMemo(() => {
-    const filtered = catalog.filter((t) => t.isNew);
-    return filtered.length >= 5 ? filtered : catalog;
-  }, [catalog]);
+    return liveNewReleases.length > 0 ? liveNewReleases : catalog;
+  }, [liveNewReleases, catalog]);
 
   const libraryTracks = useMemo(() => {
     if (libraryTab === 'local') return localTracks;
@@ -666,9 +820,11 @@ export default function App() {
     return combined;
   }, [libraryTab, localTracks, favorites, recentPlays, catalog]);
 
-  const safeDuration = Math.max(duration || currentTrack.duration || 30, 1);
+  const safeDuration = Math.max(duration || currentTrack?.duration || 30, 1);
   const progressPct = Math.min(100, Math.max(0, (currentTime / safeDuration) * 100));
-  const currentPlatformLinks = buildPlatformLinks(currentTrack);
+  const currentPlatformLinks = buildPlatformLinks(
+    currentTrack || { title: 'Alisa Beats', artist: '' }
+  );
 
   // Maintenance Screen (Eclipse Core Remote Control)
   if (remoteConfig.maintenance) {
@@ -1023,159 +1179,184 @@ export default function App() {
                       }}
                     />
 
-                    <div className="relative z-10 p-5 sm:p-7 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
-                      {/* Left Hero Info & Actions */}
-                      <div className="lg:col-span-7 min-w-0 space-y-4">
-                        <div className="flex items-center gap-2 text-[11px] font-semibold tracking-[0.16em] text-pink-200/90">
-                          <span>FEATURED TRACK</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{currentTrack.bitrateLabel || '320 KBPS'}</span>
-                        </div>
-
-                        <div className="flex items-center gap-4 min-w-0">
-                          <TrackArtwork
-                            src={currentTrack.artwork}
-                            fallbackSrc={currentTrack.fallbackArtwork}
-                            alt={currentTrack.title}
-                            className="w-16 h-16 sm:w-20 sm:h-20 shadow-[0_12px_30px_rgba(0,0,0,0.45)]"
-                            roundedClass="rounded-2xl"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <h1 className="font-display text-2xl sm:text-3xl font-bold text-white truncate">
-                              {currentTrack.title}
-                            </h1>
-                            <p className="text-sm sm:text-base text-slate-300 truncate mt-0.5">
-                              {currentTrack.artist}
-                            </p>
+                    {!currentTrack || isHomeLoading && !currentTrack ? (
+                      <div className="relative z-10 p-5 sm:p-7 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+                        <div className="lg:col-span-7 space-y-4">
+                          <div className="h-3 w-40 rounded bg-white/10 animate-pulse" />
+                          <div className="flex items-center gap-4">
+                            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-white/10 animate-pulse shrink-0" />
+                            <div className="space-y-2 flex-1">
+                              <div className="h-7 w-3/5 rounded bg-white/10 animate-pulse" />
+                              <div className="h-4 w-2/5 rounded bg-white/10 animate-pulse" />
+                            </div>
+                          </div>
+                          <div className="flex gap-2.5 pt-1">
+                            <div className="h-11 w-32 rounded-full bg-white/10 animate-pulse" />
+                            <div className="h-11 w-11 rounded-full bg-white/10 animate-pulse" />
+                            <div className="h-11 w-28 rounded-full bg-white/10 animate-pulse" />
                           </div>
                         </div>
-
-                        <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isPlaying) {
-                                togglePlayPause();
-                              } else {
-                                playTrack(currentTrack);
-                              }
-                            }}
-                            className="h-11 px-5 rounded-full ab-accent-gradient text-[#090814] font-semibold text-sm flex items-center gap-2 shadow-[0_8px_28px_rgba(249,168,212,0.34)] hover:opacity-95 transition-opacity whitespace-nowrap"
-                          >
-                            {isPlaying ? (
-                              <>
-                                <Pause className="w-4 h-4 fill-current" />
-                                <span>Pause</span>
-                              </>
-                            ) : (
-                              <>
-                                <Play className="w-4 h-4 fill-current" />
-                                <span>Play Now</span>
-                              </>
-                            )}
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => toggleFavorite(currentTrack)}
-                            className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] flex items-center justify-center transition-colors"
-                            aria-label="Favorite featured track"
-                          >
-                            <Heart
-                              className={`w-4 h-4 ${
-                                favoriteIds.has(currentTrack.id)
-                                  ? 'fill-pink-300 text-pink-300'
-                                  : 'text-slate-200'
-                              }`}
-                            />
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setShowFullPlayer(true)}
-                            className="h-11 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                          >
-                            <Maximize2 className="w-3.5 h-3.5 text-sky-200" />
-                            <span>Full Player</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setOptionsTrack(currentTrack)}
-                            className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] flex items-center justify-center text-slate-200 transition-colors"
-                            aria-label="Featured track options"
-                          >
-                            <MoreVertical className="w-4 h-4" />
-                          </button>
+                        <div className="lg:col-span-5 rounded-2xl bg-black/35 border border-white/10 p-4 min-h-[168px] space-y-3">
+                          <div className="h-3 w-24 rounded bg-white/10 animate-pulse" />
+                          <div className="h-4 w-4/5 rounded bg-white/10 animate-pulse" />
+                          <div className="h-4 w-3/5 rounded bg-white/10 animate-pulse" />
                         </div>
                       </div>
+                    ) : (
+                      <div className="relative z-10 p-5 sm:p-7 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+                        {/* Left Hero Info & Actions */}
+                        <div className="lg:col-span-7 min-w-0 space-y-4">
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold tracking-[0.14em] text-pink-200/90">
+                            <span>FEATURED TRACK</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{getQualityBadgeText(currentTrack)}</span>
+                          </div>
 
-                      {/* Right Hero: Live 3-Line Synced Lyrics + Scrubber */}
-                      {remoteConfig.features.lyrics_enabled && (
-                        <div className="lg:col-span-5 rounded-2xl bg-black/35 backdrop-blur-md border border-[rgba(244,180,224,0.18)] p-4 flex flex-col justify-between min-h-[168px]">
-                          <div className="flex items-center justify-between text-[11px] font-medium text-pink-200/80 mb-2">
-                            <span>Synced Lyrics</span>
+                          <div className="flex items-center gap-4 min-w-0">
+                            <TrackArtwork
+                              src={currentTrack.artwork}
+                              fallbackSrc={currentTrack.fallbackArtwork}
+                              alt={currentTrack.title}
+                              className="w-16 h-16 sm:w-20 sm:h-20 shadow-[0_12px_30px_rgba(0,0,0,0.45)]"
+                              roundedClass="rounded-2xl"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <h1 className="font-display text-2xl sm:text-3xl font-bold text-white truncate">
+                                {currentTrack.title}
+                              </h1>
+                              <p className="text-sm sm:text-base text-slate-300 truncate mt-0.5">
+                                {currentTrack.artist}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isPlaying) {
+                                  togglePlayPause();
+                                } else {
+                                  playTrack(currentTrack);
+                                }
+                              }}
+                              className="h-11 px-5 rounded-full ab-accent-gradient text-[#090814] font-semibold text-sm flex items-center gap-2 shadow-[0_8px_28px_rgba(249,168,212,0.34)] hover:opacity-95 transition-opacity whitespace-nowrap"
+                            >
+                              {isPlaying ? (
+                                <>
+                                  <Pause className="w-4 h-4 fill-current" />
+                                  <span>Pause</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Play className="w-4 h-4 fill-current" />
+                                  <span>Play Now</span>
+                                </>
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => toggleFavorite(currentTrack)}
+                              className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] flex items-center justify-center transition-colors"
+                              aria-label="Favorite featured track"
+                            >
+                              <Heart
+                                className={`w-4 h-4 ${
+                                  favoriteIds.has(currentTrack.id)
+                                    ? 'fill-pink-300 text-pink-300'
+                                    : 'text-slate-200'
+                                }`}
+                              />
+                            </button>
+
                             <button
                               type="button"
                               onClick={() => setShowFullPlayer(true)}
-                              className="text-slate-300 hover:text-white transition-colors"
+                              className="h-11 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
                             >
-                              Expand
+                              <Maximize2 className="w-3.5 h-3.5 text-sky-200" />
+                              <span>Full Player</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setOptionsTrack(currentTrack)}
+                              className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[rgba(244,180,224,0.22)] flex items-center justify-center text-slate-200 transition-colors"
+                              aria-label="Featured track options"
+                            >
+                              <MoreVertical className="w-4 h-4" />
                             </button>
                           </div>
+                        </div>
 
-                          <div className="space-y-1.5 my-auto py-1">
-                            {lyricsLoading ? (
-                              <div className="space-y-2">
-                                <div className="h-4 w-4/5 rounded bg-white/10 animate-pulse" />
-                                <div className="h-4 w-3/5 rounded bg-white/10 animate-pulse" />
-                              </div>
-                            ) : (
-                              heroLyricTriplet.map((line, i) => (
-                                <button
-                                  key={`${line.time}-${i}`}
-                                  type="button"
-                                  onClick={() => handleSeek(line.time)}
-                                  className={`block w-full text-left text-sm truncate transition-colors ${
-                                    line.isCurrent
-                                      ? 'font-semibold text-white'
-                                      : 'text-slate-400 hover:text-slate-200'
-                                  }`}
-                                >
-                                  {line.text}
-                                </button>
-                              ))
-                            )}
-                          </div>
+                        {/* Right Hero: Live 3-Line Synced Lyrics + Scrubber */}
+                        {remoteConfig.features.lyrics_enabled && (
+                          <div className="lg:col-span-5 rounded-2xl bg-black/35 backdrop-blur-md border border-[rgba(244,180,224,0.18)] p-4 flex flex-col justify-between min-h-[168px]">
+                            <div className="flex items-center justify-between text-[11px] font-medium text-pink-200/80 mb-2">
+                              <span>Synced Lyrics</span>
+                              <button
+                                type="button"
+                                onClick={() => setShowFullPlayer(true)}
+                                className="text-slate-300 hover:text-white transition-colors"
+                              >
+                                Expand
+                              </button>
+                            </div>
 
-                          {/* Interactive Hero Scrubber */}
-                          <div className="pt-3 mt-2 border-t border-white/10">
-                            <div className="relative h-4 flex items-center">
-                              <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
-                                <div
-                                  className="h-full ab-accent-gradient rounded-full"
-                                  style={{ width: `${progressPct}%` }}
+                            <div className="space-y-1.5 my-auto py-1">
+                              {lyricsLoading ? (
+                                <div className="space-y-2">
+                                  <div className="h-4 w-4/5 rounded bg-white/10 animate-pulse" />
+                                  <div className="h-4 w-3/5 rounded bg-white/10 animate-pulse" />
+                                </div>
+                              ) : (
+                                heroLyricTriplet.map((line, i) => (
+                                  <button
+                                    key={`${line.time}-${i}`}
+                                    type="button"
+                                    onClick={() => handleSeek(line.time)}
+                                    className={`block w-full text-left text-sm truncate transition-colors ${
+                                      line.isCurrent
+                                        ? 'font-semibold text-white'
+                                        : 'text-slate-400 hover:text-slate-200'
+                                    }`}
+                                  >
+                                    {line.text}
+                                  </button>
+                                ))
+                              )}
+                            </div>
+
+                            {/* Interactive Hero Scrubber */}
+                            <div className="pt-3 mt-2 border-t border-white/10">
+                              <div className="relative h-4 flex items-center">
+                                <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                                  <div
+                                    className="h-full ab-accent-gradient rounded-full"
+                                    style={{ width: `${progressPct}%` }}
+                                  />
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={safeDuration}
+                                  step={0.1}
+                                  value={Math.min(currentTime, safeDuration)}
+                                  onChange={(e) => handleSeek(Number(e.target.value))}
+                                  aria-label="Featured track progress"
+                                  className="ab-range absolute inset-0 w-full opacity-0 hover:opacity-100 focus:opacity-100"
                                 />
                               </div>
-                              <input
-                                type="range"
-                                min={0}
-                                max={safeDuration}
-                                step={0.1}
-                                value={Math.min(currentTime, safeDuration)}
-                                onChange={(e) => handleSeek(Number(e.target.value))}
-                                aria-label="Featured track progress"
-                                className="ab-range absolute inset-0 w-full opacity-0 hover:opacity-100 focus:opacity-100"
-                              />
-                            </div>
-                            <div className="flex items-center justify-between text-[11px] font-mono-tabular text-slate-400 mt-1">
-                              <span>{formatDuration(currentTime)}</span>
-                              <span>{formatDuration(safeDuration)}</span>
+                              <div className="flex items-center justify-between text-[11px] font-mono-tabular text-slate-400 mt-1">
+                                <span>{formatDuration(currentTime)}</span>
+                                <span>{formatDuration(safeDuration)}</span>
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      )}
-                    </div>
+                        )}
+                      </div>
+                    )}
                   </section>
 
                   {/* 2. GOOD EVENING (2x3 QUICK MIX CARDS + SHUFFLE ALL) */}
@@ -1193,7 +1374,7 @@ export default function App() {
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                      {QUICK_MIXES.map((mix) => (
+                      {quickMixes.map((mix) => (
                         <div
                           key={mix.id}
                           onClick={() => void handlePlayMix(mix)}
@@ -1234,7 +1415,7 @@ export default function App() {
                   <section aria-label="Your top mixes">
                     <h2 className="font-display text-xl font-bold text-white mb-4">Your top mixes</h2>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 sm:gap-4">
-                      {TOP_MIXES.map((mix) => (
+                      {topMixes.map((mix) => (
                         <button
                           key={mix.id}
                           type="button"
@@ -1303,7 +1484,7 @@ export default function App() {
                         {searchQuery.trim() ? `Results for "${searchQuery.trim()}"` : 'Explore Music'}
                       </h1>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        Instant search powered by iTunes catalog with synced lyrics
+                        Full-length 320 kbps streaming with real-time synced lyrics
                       </p>
                     </div>
                   </div>
@@ -1332,7 +1513,7 @@ export default function App() {
 
                   {/* Quick Mood / Artist Pills */}
                   <div className="flex items-center gap-2 overflow-x-auto ab-scrollbar pb-1">
-                    {['YOASOBI', 'The Weeknd', 'Fujii Kaze', 'Billie Eilish', 'Daft Punk', 'Lo-Fi Beats'].map(
+                    {['Trending Hindi', 'Bengali Hits', 'Arijit Singh', 'The Weeknd', 'Billie Eilish', 'YOASOBI'].map(
                       (term) => (
                         <button
                           key={term}
@@ -1368,7 +1549,7 @@ export default function App() {
                   ) : (
                     <div className="rounded-2xl ab-glass divide-y divide-white/10 overflow-hidden">
                       {(searchQuery.trim() ? searchResults : catalog).map((track, idx) => {
-                        const active = currentTrack.id === track.id;
+                        const active = currentTrack?.id === track.id;
                         return (
                           <div
                             key={track.id}
@@ -1511,7 +1692,7 @@ export default function App() {
                   ) : (
                     <div className="rounded-2xl ab-glass divide-y divide-white/10 overflow-hidden">
                       {libraryTracks.map((track) => {
-                        const active = currentTrack.id === track.id;
+                        const active = currentTrack?.id === track.id;
                         return (
                           <div
                             key={track.id}
@@ -1620,9 +1801,17 @@ export default function App() {
                   </div>
 
                   <div className="space-y-1.5">
-                    {chartTracks.map((track, idx) => {
-                      const active = currentTrack.id === track.id;
-                      return (
+                    {isHomeLoading && chartTracks.length === 0 ? (
+                      Array.from({ length: 5 }).map((_, i) => (
+                        <div
+                          key={i}
+                          className="h-12 rounded-xl bg-white/[0.04] animate-pulse"
+                        />
+                      ))
+                    ) : (
+                      chartTracks.map((track, idx) => {
+                        const active = currentTrack?.id === track.id;
+                        return (
                         <div
                           key={track.id}
                           className={`flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 transition-colors ${
@@ -1671,7 +1860,7 @@ export default function App() {
                           </div>
                         </div>
                       );
-                    })}
+                    }))}
                   </div>
                 </section>
               )}
@@ -1742,6 +1931,7 @@ export default function App() {
       </div>
 
       {/* DESKTOP & TABLET PERSISTENT AMBIENT-GLOW BOTTOM PLAYER BAR */}
+      {currentTrack && (
       <footer
         aria-label="Music player controls"
         className="hidden sm:flex fixed bottom-0 left-0 right-0 z-30 h-[84px] px-5 bg-[#0b0918]/92 backdrop-blur-2xl border-t border-[rgba(244,180,224,0.2)] shadow-[0_-12px_40px_rgba(192,132,252,0.12)] items-center justify-between gap-4"
@@ -1770,7 +1960,9 @@ export default function App() {
             >
               {currentTrack.title}
             </button>
-            <p className="text-xs text-slate-400 truncate">{currentTrack.artist}</p>
+            <p className="text-xs text-slate-400 truncate">
+              {currentTrack.artist} · {getQualityBadgeText(currentTrack)}
+            </p>
           </div>
           <button
             type="button"
@@ -1926,10 +2118,12 @@ export default function App() {
           </button>
         </div>
       </footer>
+      )}
 
       {/* MOBILE FLOATING MINI-PLAYER + BOTTOM NAVIGATION DOCK (< 640px) */}
       <div className="sm:hidden fixed bottom-0 left-0 right-0 z-30">
         {/* Compact Floating Mini-Player */}
+        {currentTrack && (
         <div className="mx-3 mb-2 rounded-2xl bg-[#131126]/95 backdrop-blur-xl border border-[rgba(244,180,224,0.24)] shadow-[0_10px_32px_rgba(0,0,0,0.55)] px-3 py-2 flex items-center justify-between gap-2.5">
           <button
             type="button"
@@ -1945,7 +2139,9 @@ export default function App() {
             />
             <div className="min-w-0 flex-1">
               <p className="text-xs font-semibold text-white truncate">{currentTrack.title}</p>
-              <p className="text-[11px] text-slate-400 truncate">{currentTrack.artist}</p>
+              <p className="text-[11px] text-slate-400 truncate">
+                {currentTrack.artist} · {getQualityBadgeText(currentTrack)}
+              </p>
             </div>
           </button>
 
@@ -1972,6 +2168,7 @@ export default function App() {
             </button>
           </div>
         </div>
+        )}
 
         {/* Sleek Bottom Navigation Dock */}
         <nav
@@ -2030,7 +2227,7 @@ export default function App() {
         volume={volume}
         shuffle={shuffle}
         repeat={repeat}
-        isFavorite={favoriteIds.has(currentTrack.id)}
+        isFavorite={currentTrack ? favoriteIds.has(currentTrack.id) : false}
         lyrics={lyrics}
         lyricsLoading={lyricsLoading}
         lyricsEnabled={remoteConfig.features.lyrics_enabled}
@@ -2069,9 +2266,12 @@ export default function App() {
         onReplaySplash={() => setShowSplash(true)}
         onInstallPWA={installPWA}
         onClearHistory={() => {
+          const emptyProfile = createEmptyTasteProfile();
           setRecentPlays([]);
+          setTasteProfile(emptyProfile);
+          saveTasteProfile(emptyProfile);
           localStorage.removeItem(STORAGE_KEYS.RECENT);
-          showToast('Listening history cleared');
+          showToast('Listening history and taste profile cleared');
         }}
       />
 

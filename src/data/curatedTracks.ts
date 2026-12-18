@@ -266,9 +266,10 @@ export const TOP_MIXES: MixCollection[] = [
 ];
 
 export const SIDEBAR_PLAYLISTS = [
-  { id: 'all', label: 'All Curated', query: '' },
-  { id: 'sakura', label: 'Sakura J-Pop', query: 'YOASOBI' },
+  { id: 'all', label: 'For You', query: '' },
+  { id: 'hindi', label: 'Trending Hindi', query: 'Trending Hindi 2025' },
+  { id: 'bengali', label: 'Bengali Twilight', query: 'Bengali Modern Hits' },
   { id: 'midnight', label: 'Midnight Synth', query: 'The Weeknd' },
-  { id: 'velvet', label: 'Velvet Chill', query: 'Fujii Kaze' },
-  { id: 'global', label: 'Global Hits', query: 'Bruno Mars' },
+  { id: 'global', label: 'Global Hits', query: 'Global Top Hits' },
+  { id: 'anime', label: 'Anime & OST', query: 'YOASOBI' },
 ];

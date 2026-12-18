@@ -1,4 +1,6 @@
-export type TrackSource = 'curated' | 'itunes' | 'local';
+export type TrackSource = 'jiosaavn' | 'piped' | 'itunes' | 'local' | 'curated';
+
+export type TrackQualityTag = '320 kbps • Full' | '30s Preview' | 'Local Audio';
 
 export interface Track {
   id: string;
@@ -11,7 +13,11 @@ export interface Track {
   audioUrl: string;
   source: TrackSource;
   genre?: string;
+  language?: string;
+  year?: string;
   bitrateLabel?: string;
+  qualityTag?: TrackQualityTag;
+  isFullLength?: boolean;
   isNew?: boolean;
   isGlobalChart?: boolean;
   chartRank?: number;
@@ -35,6 +41,17 @@ export interface MixCollection {
   artwork: string;
   searchQuery: string;
   trackIds: string[];
+}
+
+export interface TasteProfile {
+  playCount: number;
+  languages: Record<string, number>;
+  artists: Record<string, number>;
+  eras: Record<string, number>;
+  moods: Record<string, number>;
+  recentSearches: string[];
+  likedIds: string[];
+  updatedAt: number;
 }
 
 export interface RemoteAnnouncement {

@@ -134,7 +134,13 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
         <div className="text-center min-w-0 px-2">
           <p className="text-[11px] uppercase tracking-[0.18em] text-pink-200/80 font-medium">
-            Now Playing
+            Now Playing ·{' '}
+            {track.qualityTag ||
+              (track.source === 'local'
+                ? 'Local Audio'
+                : track.isFullLength
+                  ? '320 kbps • Full'
+                  : '30s Preview')}
           </p>
           <p className="text-xs text-slate-400 truncate max-w-[220px] sm:max-w-md">
             {track.album}
