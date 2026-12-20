@@ -62,6 +62,11 @@ import {
 } from './services/googleSync';
 import { fetchSyncedLyrics } from './services/lyricsService';
 import {
+  deleteLocalAudioRecord,
+  loadPersistedLocalTracks,
+  saveLocalAudioRecord,
+} from './services/localAudioDb';
+import {
   SearchNetworkError,
   fetchRelatedVibeTracks,
   markYouTubeVideoFailed,
@@ -1021,11 +1026,17 @@ export default function App() {
       setPlaybackError(null);
       recordRecentPlay(track);
 
-      const startedImmediately = engageTrackEngine(track, 0, requestId);
+      const isPreviewOnly =
+        track.source !== 'local' &&
+        track.source !== 'youtube' &&
+        (track.source === 'itunes' || track.isFullLength === false);
       const needsResolution =
         track.source !== 'local' &&
         track.source !== 'youtube' &&
-        (!track.isFullLength || track.source === 'itunes' || !track.audioUrl);
+        (isPreviewOnly || !track.audioUrl);
+
+      // Never silently start a 30-second iTunes preview before attempting full-length resolution
+      const startedImmediately = isPreviewOnly ? false : engageTrackEngine(track, 0, requestId);
 
       if (!startedImmediately) {
         setIsPlaying(false);
@@ -1060,10 +1071,14 @@ export default function App() {
               return;
             }
             const upgradedToYoutube = resolved.source === 'youtube' && Boolean(resolved.videoId);
-            const upgradedToAudio = Boolean(resolved.audioUrl && resolved.audioUrl !== track.audioUrl);
-            const hasPlayableStream = upgradedToYoutube || upgradedToAudio || Boolean(resolved.audioUrl);
+            const upgradedToFullAudio =
+              Boolean(resolved.audioUrl) &&
+              resolved.source !== 'itunes' &&
+              resolved.isFullLength !== false;
+            const hasFullLengthStream = upgradedToYoutube || upgradedToFullAudio;
+            const hasPreviewFallback = !hasFullLengthStream && Boolean(resolved.audioUrl);
 
-            if (upgradedToYoutube || upgradedToAudio) {
+            if (hasFullLengthStream) {
               setCurrentTrack(resolved);
               if (resolved.duration > 0) setDuration(resolved.duration);
               setSearchResults((prev) =>
@@ -1086,10 +1101,29 @@ export default function App() {
                     : 0;
                 engageTrackEngine(resolved, resumeOffset, requestId);
               }
-            } else if (!startedImmediately && !hasPlayableStream) {
+            } else if (hasPreviewFallback) {
+              // Full-length resolution failed: explicitly label as 30s preview and inform user
+              const previewTrack: Track = {
+                ...resolved,
+                isFullLength: false,
+                bitrateLabel: '30S PREVIEW',
+                qualityTag: '30s Preview',
+              };
+              setCurrentTrack(previewTrack);
+              setSearchResults((prev) =>
+                prev.map((item) => (item.id === track.id ? previewTrack : item))
+              );
+              setQueue((prev) => {
+                const updated = prev.map((item) => (item.id === track.id ? previewTrack : item));
+                queueRef.current = updated;
+                return updated;
+              });
+              showToast(`Full track unavailable — playing 30s preview of "${track.title}".`);
+              engageTrackEngine(previewTrack, 0, requestId);
+            } else {
               setIsBuffering(false);
               setIsPlaying(false);
-              const msg = `Audio unavailable for "${track.title}".`;
+              const msg = `Full audio unavailable for "${track.title}".`;
               setPlaybackError(msg);
               showToast(msg);
             }
@@ -1108,7 +1142,7 @@ export default function App() {
           });
       }
 
-      // Append ONLY fresh, unplayed related tracks when queue has <= 2 songs remaining
+      // Fetch fresh, unplayed related tracks when queue has <= 2 songs remaining
       const remaining = activeQueue.length - 1 - targetIndex;
       if (track.source !== 'local' && remaining <= 2 && !isFetchingRelatedRef.current) {
         const relatedController = new AbortController();
@@ -1163,11 +1197,20 @@ export default function App() {
           targetIndex = 0;
         }
       } else {
-        const basePool = [...catalog, ...liveChartTracks, ...liveNewReleases, ...queueRef.current];
-        const upcoming = sortQueueByVibe(
-          track,
-          basePool.filter((t) => t.id !== track.id && !playedIdsRef.current.has(t.id))
-        );
+        // For single-track plays (Hero, Search, Recent), only keep genuinely same-artist or same-genre
+        // local pool items so unrelated Home tracks never hijack "Next", and let fetchRelatedVibeTracks populate Up Next.
+        const trackArtistPrimary = track.artist.split(/,|&|feat\.?|ft\.?/i)[0]?.trim().toLowerCase() || '';
+        const basePool = [...catalog, ...liveChartTracks, ...liveNewReleases];
+        const sameVibePool = basePool.filter((t) => {
+          if (t.id === track.id || playedIdsRef.current.has(t.id)) return false;
+          const candArtist = t.artist.toLowerCase();
+          if (trackArtistPrimary.length >= 3 && candArtist.includes(trackArtistPrimary)) return true;
+          if (track.language && t.language && track.language === t.language && t.genre === track.genre) {
+            return true;
+          }
+          return false;
+        });
+        const upcoming = sortQueueByVibe(track, sameVibePool).slice(0, 2);
         cleanQueue = dedupeTracksUnique([track, ...upcoming]);
         targetIndex = 0;
       }
@@ -1744,20 +1787,62 @@ export default function App() {
     }
   }, [currentTrack, isPlaying, playCurrent, pauseCurrent, handlePrev, handleNext, handleSeek]);
 
-  // Local Audio File Picker with tracked Blob URL lifecycle
+  // Hydrate persisted on-device local audio files from IndexedDB on mount
+  useEffect(() => {
+    let cancelled = false;
+    void loadPersistedLocalTracks(
+      (url) => localBlobUrlsRef.current.add(url),
+      ARTWORK_ASSETS.obsidian
+    ).then((restored) => {
+      if (cancelled || restored.length === 0) return;
+      setLocalTracks((prev) => {
+        const existingIds = new Set(prev.map((item) => item.id));
+        const unique = restored.filter((item) => !existingIds.has(item.id));
+        return unique.length > 0 ? [...prev, ...unique] : prev;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Local Audio File Picker with IndexedDB persistence & tracked Blob URL lifecycle
   const handleLocalFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
     const added: Track[] = [];
+    let savedToDeviceCount = 0;
+    let quotaExceededCount = 0;
+    let storageFailedCount = 0;
+
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       const objectUrl = URL.createObjectURL(file);
       localBlobUrlsRef.current.add(objectUrl);
       const { title, artist } = parseLocalFilename(file.name);
       const fileDuration = await getAudioFileDuration(objectUrl);
+      const trackId = `local-${Date.now()}-${i}-${file.name}`;
+      const saveResult = await saveLocalAudioRecord({
+        id: trackId,
+        title,
+        artist,
+        album: 'Local Library',
+        duration: fileDuration,
+        fileName: file.name,
+        mimeType: file.type || 'audio/mpeg',
+        blob: file,
+        addedAt: Date.now() + i,
+      });
+      if (saveResult.ok) {
+        savedToDeviceCount++;
+      } else if (saveResult.reason === 'quota') {
+        quotaExceededCount++;
+      } else {
+        storageFailedCount++;
+      }
       added.push({
-        id: `local-${Date.now()}-${i}-${file.name}`,
+        id: trackId,
         title,
         artist,
         album: 'Local Library',
@@ -1776,7 +1861,19 @@ export default function App() {
     if (added.length > 0) {
       setLocalTracks((prev) => [...added, ...prev]);
       playTrack(added[0], [...added, ...queueRef.current]);
-      showToast(`Added ${added.length} local track${added.length > 1 ? 's' : ''}`);
+      if (quotaExceededCount > 0 && savedToDeviceCount === 0) {
+        showToast(
+          `Added ${added.length} local track${added.length > 1 ? 's' : ''} for this session only — device storage quota exceeded.`
+        );
+      } else if (quotaExceededCount > 0 || storageFailedCount > 0) {
+        showToast(
+          `Saved ${savedToDeviceCount}/${added.length} track${added.length > 1 ? 's' : ''} on this device; remaining will play for this session only.`
+        );
+      } else {
+        showToast(
+          `Saved ${savedToDeviceCount} local track${savedToDeviceCount > 1 ? 's' : ''} on this device (not uploaded to Google Drive).`
+        );
+      }
     }
     e.target.value = '';
   };
@@ -1792,6 +1889,7 @@ export default function App() {
         setDuration(0);
       }
       setLocalTracks((prev) => prev.filter((item) => item.id !== track.id));
+      void deleteLocalAudioRecord(track.id);
       setQueue((prev) => {
         const filtered = prev.filter((item) => item.id !== track.id);
         queueRef.current = filtered;
