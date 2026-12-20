@@ -1,4 +1,4 @@
-const CACHE_NAME = 'alisa-beats-v9';
+const CACHE_NAME = 'alisa-beats-v10';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -43,7 +43,7 @@ self.addEventListener('fetch', (event) => {
           caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
           return response;
         })
-        .catch(() => caches.match('./index.html'))
+        .catch(async () => (await caches.match('./index.html')) || (await caches.match('./')) || Response.error())
     );
     return;
   }

@@ -235,18 +235,28 @@ export default function App() {
       ? stored
       : '320kbps';
   });
-  const [favorites, setFavorites] = useState<Track[]>(() =>
-    readStorageJson<Track[]>(STORAGE_KEYS.FAVORITES, []).filter(
-      (t) => t && t.source !== 'local' && !t.audioUrl?.startsWith('blob:')
-    )
-  );
+  const [favorites, setFavorites] = useState<Track[]>(() => {
+    const raw = readStorageJson<unknown>(STORAGE_KEYS.FAVORITES, []);
+    return Array.isArray(raw)
+      ? raw.filter((t): t is Track => Boolean(t) && typeof t === 'object' && t.source !== 'local' && !t.audioUrl?.startsWith('blob:'))
+      : [];
+  });
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
-  const [recentPlays, setRecentPlays] = useState<RecentPlayEntry[]>(() =>
-    readStorageJson<RecentPlayEntry[]>(STORAGE_KEYS.RECENT, [])
-  );
-  const [userPlaylists, setUserPlaylists] = useState<UserPlaylist[]>(() =>
-    readStorageJson<UserPlaylist[]>(STORAGE_KEYS.PLAYLISTS, [])
-  );
+  const [recentPlays, setRecentPlays] = useState<RecentPlayEntry[]>(() => {
+    const raw = readStorageJson<unknown>(STORAGE_KEYS.RECENT, []);
+    return Array.isArray(raw)
+      ? raw.filter((r): r is RecentPlayEntry => Boolean(r) && typeof r === 'object' && Boolean(r.track))
+      : [];
+  });
+  const [userPlaylists, setUserPlaylists] = useState<UserPlaylist[]>(() => {
+    const raw = readStorageJson<unknown>(STORAGE_KEYS.PLAYLISTS, []);
+    return Array.isArray(raw)
+      ? raw.filter(
+          (pl): pl is UserPlaylist =>
+            Boolean(pl) && typeof pl === 'object' && typeof pl.id === 'string' && Array.isArray(pl.tracks)
+        )
+      : [];
+  });
   const [tasteProfile, setTasteProfile] = useState<TasteProfile>(() => loadTasteProfile());
   const [googleUser, setGoogleUser] = useState<GoogleUserProfile | null>(() => loadSavedGoogleUser());
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
@@ -314,6 +324,7 @@ export default function App() {
   const [accountSubView, setAccountSubView] = useState<AccountSubView>('main');
   const [showCreatePlaylist, setShowCreatePlaylist] = useState(false);
   const [createPlaylistSeedTrack, setCreatePlaylistSeedTrack] = useState<Track | null>(null);
+  const [pendingDriveRestore, setPendingDriveRestore] = useState<LibraryBackupPayload | null>(null);
   const [copiedTrackId, setCopiedTrackId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -345,6 +356,8 @@ export default function App() {
   localTracksRef.current = localTracks;
   const searchRequestIdRef = useRef(0);
   const immediateSearchRef = useRef(false);
+  const mixRequestIdRef = useRef(0);
+  const mixAbortRef = useRef<AbortController | null>(null);
   const resolveAbortRef = useRef<AbortController | null>(null);
   const relatedAbortRef = useRef<AbortController | null>(null);
   const lyricsRequestIdRef = useRef(0);
@@ -1495,6 +1508,10 @@ export default function App() {
 
   const handlePlayMix = useCallback(
     async (mix: MixCollection) => {
+      const requestId = ++mixRequestIdRef.current;
+      mixAbortRef.current?.abort();
+      mixAbortRef.current = null;
+
       const matchingCatalog = catalog.filter(
         (t) =>
           mix.searchQuery &&
@@ -1508,8 +1525,11 @@ export default function App() {
       }
 
       if (isOnline && mix.searchQuery) {
+        const controller = new AbortController();
+        mixAbortRef.current = controller;
         try {
-          const live = await searchFullLengthTracks(mix.searchQuery, 15);
+          const live = await searchFullLengthTracks(mix.searchQuery, 15, controller.signal);
+          if (controller.signal.aborted || mixRequestIdRef.current !== requestId) return;
           if (live.length > 0) {
             setCatalog((prev) => {
               const seen = new Set(live.map((l) => l.id));
@@ -1527,6 +1547,10 @@ export default function App() {
           }
         } catch {
           // Keep current queue state
+        } finally {
+          if (mixAbortRef.current === controller) {
+            mixAbortRef.current = null;
+          }
         }
       }
     },
@@ -1882,8 +1906,12 @@ export default function App() {
     (track: Track) => {
       if (currentTrackRef.current?.id === track.id) {
         stopAllEngines();
+        activeTrackIdRef.current = null;
+        currentIndexRef.current = -1;
+        setCurrentIndex(-1);
         setIsPlaying(false);
         setIsBuffering(false);
+        setPlaybackError(null);
         setCurrentTrack(null);
         setCurrentTime(0);
         setDuration(0);
@@ -1915,14 +1943,14 @@ export default function App() {
       const isAlreadyFav = favorites.some((t) => t.id === track.id);
       setFavorites((prev) => {
         const exists = prev.some((t) => t.id === track.id);
-        if (exists) {
-          showToast(`Removed "${track.title}" from favorites`);
-          return prev.filter((t) => t.id !== track.id);
-        }
-        showToast(`Saved "${track.title}" to favorites`);
-        return [track, ...prev];
+        return exists ? prev.filter((t) => t.id !== track.id) : [track, ...prev];
       });
       setTasteProfile((prev) => recordLikeInTaste(prev, track, !isAlreadyFav));
+      showToast(
+        isAlreadyFav
+          ? `Removed "${track.title}" from favorites`
+          : `Saved "${track.title}" to favorites`
+      );
     },
     [favorites, showToast]
   );
@@ -1934,14 +1962,37 @@ export default function App() {
         `${window.location.origin}${window.location.pathname}?q=${encodeURIComponent(
           `${track.title} ${track.artist}`
         )}`;
+      let copied = false;
       try {
-        await navigator.clipboard.writeText(shareUrl);
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(shareUrl);
+          copied = true;
+        }
       } catch {
-        // Fallback no-op
+        // Try legacy fallback below
       }
-      setCopiedTrackId(track.id);
-      showToast('Track link copied to clipboard');
-      window.setTimeout(() => setCopiedTrackId(null), 1800);
+      if (!copied) {
+        try {
+          const area = document.createElement('textarea');
+          area.value = shareUrl;
+          area.setAttribute('readonly', '');
+          area.style.position = 'fixed';
+          area.style.opacity = '0';
+          document.body.appendChild(area);
+          area.select();
+          copied = document.execCommand('copy');
+          document.body.removeChild(area);
+        } catch {
+          copied = false;
+        }
+      }
+      if (copied) {
+        setCopiedTrackId(track.id);
+        showToast('Track link copied to clipboard');
+        window.setTimeout(() => setCopiedTrackId(null), 1800);
+      } else {
+        showToast('Could not copy link in this browser');
+      }
     },
     [showToast]
   );
@@ -1985,15 +2036,12 @@ export default function App() {
 
   const handleToggleTrackInPlaylist = useCallback(
     (playlistId: string, track: Track) => {
+      const targetPl = userPlaylists.find((pl) => pl.id === playlistId);
+      if (!targetPl) return;
+      const exists = targetPl.tracks.some((t) => t.id === track.id);
       setUserPlaylists((prev) =>
         prev.map((pl) => {
           if (pl.id !== playlistId) return pl;
-          const exists = pl.tracks.some((t) => t.id === track.id);
-          showToast(
-            exists
-              ? `Removed "${track.title}" from "${pl.name}"`
-              : `Added "${track.title}" to "${pl.name}"`
-          );
           return {
             ...pl,
             tracks: exists ? pl.tracks.filter((t) => t.id !== track.id) : [track, ...pl.tracks],
@@ -2001,8 +2049,13 @@ export default function App() {
           };
         })
       );
+      showToast(
+        exists
+          ? `Removed "${track.title}" from "${targetPl.name}"`
+          : `Added "${track.title}" to "${targetPl.name}"`
+      );
     },
-    [showToast]
+    [userPlaylists, showToast]
   );
 
   const handleDeletePlaylist = useCallback(
@@ -2092,19 +2145,14 @@ export default function App() {
       const remote = await restoreLibraryFromGoogleDrive(user.accessToken).catch(() => null);
       if (remote && (remote.playlists?.length || remote.favorites?.length)) {
         const hasLocalData = userPlaylists.length > 0 || favorites.length > 0;
-        const shouldRestore =
-          !hasLocalData ||
-          window.confirm(
-            'A Google Drive backup was found. Replace your current local playlists and favorites with the cloud backup?'
-          );
-        if (shouldRestore) {
+        if (!hasLocalData) {
           applyBackupPayload(remote);
           const syncedNow = Date.now();
           setLastSyncedAt(syncedNow);
           writeStorageString(STORAGE_KEYS.LAST_SYNCED, String(syncedNow));
           showToast('Restored library from Google Drive');
         } else {
-          showToast('Kept local library. Use Sync Now to update Google Drive.');
+          setPendingDriveRestore(remote);
         }
       }
     } catch (err) {
@@ -2164,13 +2212,8 @@ export default function App() {
         return;
       }
       const hasLocalData = userPlaylists.length > 0 || favorites.length > 0;
-      if (
-        hasLocalData &&
-        !window.confirm(
-          'Replace your current local playlists, favorites, and history with the Google Drive backup?'
-        )
-      ) {
-        showToast('Restore cancelled — local library kept');
+      if (hasLocalData) {
+        setPendingDriveRestore(remote);
         return;
       }
       applyBackupPayload(remote);
@@ -2390,6 +2433,11 @@ export default function App() {
               src={googleUser?.picture || './icon.png?v=2'}
               referrerPolicy="no-referrer"
               alt={displayName}
+              onError={(e) => {
+                if (!e.currentTarget.src.endsWith('icon.png?v=2')) {
+                  e.currentTarget.src = './icon.png?v=2';
+                }
+              }}
               className="w-full h-full object-cover"
             />
           </button>
@@ -4286,7 +4334,7 @@ export default function App() {
         isBuffering={isBuffering}
         playbackError={playbackError}
         currentTime={currentTime}
-        duration={safeDuration}
+        duration={duration}
         volume={volume}
         isMuted={isMuted}
         shuffle={shuffle}
@@ -4326,12 +4374,17 @@ export default function App() {
         isSyncingDrive={isSyncingDrive}
         lastSyncedAt={lastSyncedAt}
         onChangeSubView={handleAccountSubViewChange}
-        onClose={() =>
-          closeOverlayCleanly(() => {
+        onClose={() => {
+          if (accountSubView !== 'main') {
             setAccountSubView('main');
             setShowAccountDrawer(false);
-          })
-        }
+          } else {
+            closeOverlayCleanly(() => {
+              setAccountSubView('main');
+              setShowAccountDrawer(false);
+            });
+          }
+        }}
         onSaveDisplayName={(name) => {
           setDisplayName(name);
           showToast('Display name updated');
@@ -4363,6 +4416,61 @@ export default function App() {
         onExportBackup={handleExportBackup}
         onImportBackupFile={handleImportBackupFile}
       />
+
+      {/* In-app Google Drive Restore Confirmation Modal (replaces blocked window.confirm) */}
+      {pendingDriveRestore && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          onClick={() => {
+            setPendingDriveRestore(null);
+            showToast('Kept local library. Use Sync Now to update Google Drive.');
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Google Drive backup restore"
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl ab-modal-surface p-5 sm:p-6 text-slate-100 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1.5">
+              <h2 className="font-display text-base font-bold text-white">Restore Cloud Backup?</h2>
+              <p className="text-sm text-slate-300 leading-relaxed">
+                Replace your current local playlists, favorites, and history with the Google Drive
+                backup ({pendingDriveRestore.playlists.length} playlists,{' '}
+                {pendingDriveRestore.favorites.length} favorites)?
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingDriveRestore(null);
+                  showToast('Kept local library. Use Sync Now to update Google Drive.');
+                }}
+                className="ab-ripple-host ab-tactile min-h-[44px] px-4 py-2 rounded-xl bg-[#1b1833] hover:bg-[#242044] border border-white/10 text-sm font-medium text-slate-200"
+              >
+                Keep Local
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const payload = pendingDriveRestore;
+                  setPendingDriveRestore(null);
+                  applyBackupPayload(payload);
+                  const syncedNow = Date.now();
+                  setLastSyncedAt(syncedNow);
+                  writeStorageString(STORAGE_KEYS.LAST_SYNCED, String(syncedNow));
+                  showToast('Restored library from Google Drive');
+                }}
+                className="ab-ripple-host ab-tactile min-h-[44px] px-4 py-2 rounded-xl ab-accent-gradient text-[#090814] font-semibold text-sm"
+              >
+                Replace
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast Feedback */}
       {toastMessage && (

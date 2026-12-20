@@ -79,7 +79,7 @@ export function isMatchingLyricsCandidate(
   const candArtistPrimary = normalizeLyricsText(extractPrimaryArtist(candidate.artistName || ''));
   const artistDirectMatch =
     candArtist.includes(targArtistPrimary) ||
-    targArtistPrimary.includes(candArtistPrimary);
+    (candArtistPrimary.length > 0 && targArtistPrimary.includes(candArtistPrimary));
 
   if (!artistDirectMatch) {
     const targArtistTokens = tokenizeLyricsMeta(targArtistPrimary);

@@ -169,6 +169,11 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
                 src={googleUser?.picture || './icon.png?v=2'}
                 referrerPolicy="no-referrer"
                 alt={displayName}
+                onError={(e) => {
+                  if (!e.currentTarget.src.endsWith('icon.png?v=2')) {
+                    e.currentTarget.src = './icon.png?v=2';
+                  }
+                }}
                 className="w-10 h-10 rounded-xl object-cover border border-[rgba(244,180,224,0.38)] shadow-[0_0_18px_rgba(249,168,212,0.25)] shrink-0 bg-[#1b1833]"
               />
             )}
@@ -209,6 +214,11 @@ export const AccountDrawer: React.FC<AccountDrawerProps> = ({
                             src={googleUser.picture || './icon.png?v=2'}
                             referrerPolicy="no-referrer"
                             alt={googleUser.name}
+                            onError={(e) => {
+                              if (!e.currentTarget.src.endsWith('icon.png?v=2')) {
+                                e.currentTarget.src = './icon.png?v=2';
+                              }
+                            }}
                             className="w-10 h-10 rounded-full object-cover border border-pink-300/35 shrink-0"
                           />
                           <div className="min-w-0">

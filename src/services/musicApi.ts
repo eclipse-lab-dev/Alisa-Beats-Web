@@ -120,9 +120,13 @@ export function unescapeHtmlEntities(input: string): string {
     .replace(/&#039;|&apos;|&#39;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const n = parseInt(hex, 16);
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : _;
+    })
     .replace(/&#(\d+);/g, (_, code) => {
       const n = Number(code);
-      return Number.isFinite(n) ? String.fromCharCode(n) : _;
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : _;
     });
 }
 
@@ -948,10 +952,13 @@ export function isSameOriginalTrack(candidate: Track, target: Pick<Track, 'title
   const candArtistCompact = compactAlphaNum(candidate.artist);
   if (!targetPrimary || !candArtistNorm) return false;
 
+  const candArtistPrimary = normalizeForMatch(extractPrimaryArtist(candidate.artist));
   if (
     candArtistNorm.includes(targetPrimary) ||
-    targetPrimary.includes(normalizeForMatch(extractPrimaryArtist(candidate.artist))) ||
-    (targetCompact.length >= 4 && (candArtistCompact.includes(targetCompact) || targetCompact.includes(candArtistCompact)))
+    (candArtistPrimary.length > 0 && targetPrimary.includes(candArtistPrimary)) ||
+    (targetCompact.length >= 4 &&
+      (candArtistCompact.includes(targetCompact) ||
+        (candArtistCompact.length >= 4 && targetCompact.includes(candArtistCompact))))
   ) {
     return true;
   }

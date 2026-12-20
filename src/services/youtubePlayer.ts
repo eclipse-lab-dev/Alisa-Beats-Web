@@ -224,6 +224,14 @@ export class YouTubeAudioController {
             const readyTimeout = window.setTimeout(() => {
               if (!this.isReady && !this.isDestroyed) {
                 this.initPromise = null;
+                if (this.player) {
+                  try {
+                    this.player.destroy();
+                  } catch {
+                    // Ignore destroy errors
+                  }
+                  this.player = null;
+                }
                 reject(new Error('YouTube player onReady timed out'));
               }
             }, 12000);

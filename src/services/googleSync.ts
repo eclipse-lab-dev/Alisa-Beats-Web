@@ -138,6 +138,56 @@ export function sanitizeBackupPayload(raw: unknown): LibraryBackupPayload | null
       ? obj.displayName.trim().slice(0, 60)
       : 'Alisa Listener';
 
+  const rawTaste =
+    obj.tasteProfile && typeof obj.tasteProfile === 'object'
+      ? (obj.tasteProfile as Partial<NonNullable<LibraryBackupPayload['tasteProfile']>>)
+      : null;
+
+  const sanitizeWeightMap = (input: unknown): Record<string, number> => {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+      if (typeof k === 'string' && k.trim() && typeof v === 'number' && Number.isFinite(v)) {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
+  const safeTasteProfile: LibraryBackupPayload['tasteProfile'] = rawTaste
+    ? {
+        playCount:
+          typeof rawTaste.playCount === 'number' && Number.isFinite(rawTaste.playCount)
+            ? Math.max(0, Math.floor(rawTaste.playCount))
+            : 0,
+        languages: sanitizeWeightMap(rawTaste.languages),
+        artists: sanitizeWeightMap(rawTaste.artists),
+        genres: sanitizeWeightMap(rawTaste.genres),
+        eras: sanitizeWeightMap(rawTaste.eras),
+        moods: sanitizeWeightMap(rawTaste.moods),
+        recentSearches: Array.isArray(rawTaste.recentSearches)
+          ? rawTaste.recentSearches.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 10)
+          : [],
+        likedIds: Array.isArray(rawTaste.likedIds)
+          ? rawTaste.likedIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 120)
+          : [],
+        updatedAt:
+          typeof rawTaste.updatedAt === 'number' && Number.isFinite(rawTaste.updatedAt)
+            ? rawTaste.updatedAt
+            : Date.now(),
+      }
+    : {
+        playCount: 0,
+        languages: {},
+        artists: {},
+        genres: {},
+        eras: {},
+        moods: {},
+        recentSearches: [],
+        likedIds: [],
+        updatedAt: Date.now(),
+      };
+
   return {
     version: 1,
     exportedAt:
@@ -149,7 +199,7 @@ export function sanitizeBackupPayload(raw: unknown): LibraryBackupPayload | null
     favorites: safeFavorites,
     playlists: safePlaylists,
     recentPlays: safeRecentPlays,
-    tasteProfile: obj.tasteProfile as LibraryBackupPayload['tasteProfile'],
+    tasteProfile: safeTasteProfile,
   };
 }
 
