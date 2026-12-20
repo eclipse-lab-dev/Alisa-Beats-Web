@@ -3,7 +3,7 @@ import { searchItunesTracks } from './itunesApi';
 import { isValidYouTubeVideoId } from './youtubePlayer';
 
 const MIRROR_TIMEOUT_MS = 8500;
-const YOUTUBE_SEARCH_TIMEOUT_MS = 5500;
+const YOUTUBE_SEARCH_TIMEOUT_MS = 8500;
 const MIRROR_COOLDOWN_MS = 3 * 60 * 1000;
 
 export class SearchNetworkError extends Error {
@@ -67,6 +67,8 @@ const KNOCKOFF_KEYWORDS = [
   'lofi',
   'status',
   'whatsapp',
+  'happy birthday',
+  'birthday song',
   '8d',
   'ringtone',
   'bgm',
@@ -833,10 +835,11 @@ async function searchYouTubeMultiSource(
   limit = 15,
   signal?: AbortSignal
 ): Promise<Track[]> {
-  // Query JSON mirrors and CORS-proxied HTML parser cleanly
-  const [invRes, pipedRes] = await Promise.allSettled([
+  // Query JSON mirrors and CORS-proxied HTML parser in parallel so dead mirrors never block results
+  const [invRes, pipedRes, htmlRes] = await Promise.allSettled([
     searchInvidiousMirrors(query, limit, signal),
     searchPipedYouTubeIds(query, limit, signal),
+    searchYouTubeHtmlFallback(query, limit, signal),
   ]);
 
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -849,10 +852,14 @@ async function searchYouTubeMultiSource(
     pipedRes.status === 'fulfilled'
       ? pipedRes.value
       : { tracks: [], succeeded: false, rateLimited: false };
+  const htmlData =
+    htmlRes.status === 'fulfilled'
+      ? htmlRes.value
+      : { tracks: [], succeeded: false, rateLimited: false };
 
   const combined: Track[] = [];
   const seenVideoIds = new Set<string>();
-  for (const t of [...invData.tracks, ...pipedData.tracks]) {
+  for (const t of [...invData.tracks, ...pipedData.tracks, ...htmlData.tracks]) {
     if (isValidYouTubeVideoId(t.videoId) && !isYouTubeVideoFailed(t.videoId) && !seenVideoIds.has(t.videoId)) {
       seenVideoIds.add(t.videoId);
       combined.push(t);
@@ -861,12 +868,6 @@ async function searchYouTubeMultiSource(
 
   if (combined.length > 0) {
     return combined.slice(0, limit);
-  }
-
-  // Fallback: CORS-proxied YouTube HTML ytInitialData parser
-  const htmlData = await searchYouTubeHtmlFallback(query, limit, signal);
-  if (htmlData.tracks.length > 0) {
-    return htmlData.tracks;
   }
 
   if (!invData.succeeded && !pipedData.succeeded && !htmlData.succeeded) {
@@ -886,6 +887,48 @@ async function searchYouTubeMultiSource(
  * Checks whether two tracks represent the same original song by comparing
  * BOTH normalized title and primary artist (rejects mismatched cover artists).
  */
+function compactAlphaNum(text: string): string {
+  return normalizeForMatch(text).replace(/\s+/g, '');
+}
+
+function splitArtistNames(artist: string): string[] {
+  return artist
+    .split(/,|&|feat\.?|ft\.?|×/i)
+    .map((part) => part.replace(/\s*-\s*topic$/i, '').replace(/\s*vevo$/i, '').trim())
+    .filter((part) => part.length > 1);
+}
+
+export function artistMatchesTarget(candidateArtist: string, targetArtist: string): boolean {
+  const targetNames = splitArtistNames(targetArtist);
+  const candNames = splitArtistNames(candidateArtist);
+  if (targetNames.length === 0 || candNames.length === 0) return false;
+
+  for (const tName of targetNames) {
+    const tNorm = normalizeForMatch(tName);
+    const tCompact = compactAlphaNum(tName);
+    if (!tNorm || tCompact.length < 2) continue;
+
+    for (const cName of candNames) {
+      const cNorm = normalizeForMatch(cName);
+      const cCompact = compactAlphaNum(cName);
+      if (!cNorm) continue;
+
+      if (cNorm === tNorm || (tCompact.length >= 4 && cCompact === tCompact)) {
+        return true;
+      }
+      // Require word-boundary match so "Alok" does not match "Alok&SukhBir" or "Aloka"
+      const boundaryRe = new RegExp(
+        `(^|\\s)${tNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s|$)`,
+        'i'
+      );
+      if (tNorm.length >= 3 && boundaryRe.test(cNorm)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function isSameOriginalTrack(candidate: Track, target: Pick<Track, 'title' | 'artist'>): boolean {
   const candTitle = normalizeForMatch(candidate.title);
   const targTitle = normalizeForMatch(target.title);
@@ -900,14 +943,28 @@ export function isSameOriginalTrack(candidate: Track, target: Pick<Track, 'title
   if (!titleMatches) return false;
 
   const targetPrimary = normalizeForMatch(extractPrimaryArtist(target.artist));
+  const targetCompact = compactAlphaNum(extractPrimaryArtist(target.artist));
   const candArtistNorm = normalizeForMatch(candidate.artist);
+  const candArtistCompact = compactAlphaNum(candidate.artist);
   if (!targetPrimary || !candArtistNorm) return false;
 
   if (
     candArtistNorm.includes(targetPrimary) ||
-    targetPrimary.includes(normalizeForMatch(extractPrimaryArtist(candidate.artist)))
+    targetPrimary.includes(normalizeForMatch(extractPrimaryArtist(candidate.artist))) ||
+    (targetCompact.length >= 4 && (candArtistCompact.includes(targetCompact) || targetCompact.includes(candArtistCompact)))
   ) {
     return true;
+  }
+
+  // Official label uploads on YouTube often put "Artist - Song Title" in the video title
+  if (candidate.source === 'youtube') {
+    const candTitleCompact = compactAlphaNum(candidate.title);
+    if (
+      candTitle.includes(targetPrimary) ||
+      (targetCompact.length >= 4 && candTitleCompact.includes(targetCompact))
+    ) {
+      return true;
+    }
   }
 
   const targetArtistTokens = tokenize(targetPrimary);
@@ -1202,7 +1259,8 @@ export async function resolveFullLengthTrack(
   }
 
   const primaryArtist = extractPrimaryArtist(track.artist);
-  const strictQuery = `${track.title} ${primaryArtist}`.trim();
+  const cleanTitle = track.title.replace(/\s*\([^)]*\)/g, '').replace(/\s*\[[^\]]*\]/g, '').trim() || track.title;
+  const strictQuery = `${cleanTitle} ${primaryArtist}`.trim();
 
   // 1) Try JioSaavn mirrors matching BOTH title AND primary artist
   try {
@@ -1294,19 +1352,48 @@ export async function fetchRelatedVibeTracks(
     }
   }
 
-  const primaryArtist = extractPrimaryArtist(track.artist);
+  const artists = splitArtistNames(track.artist).filter((a) => !/^youtube music$/i.test(a));
   const query =
-    primaryArtist && !/^youtube music$/i.test(primaryArtist)
-      ? `${primaryArtist} ${track.language || ''}`.trim()
-      : normalizeForMatch(track.title).split(' ').slice(0, 3).join(' ');
+    artists.length >= 2
+      ? `${artists[0]} ${artists[1]}`.trim()
+      : artists[0]
+        ? `${artists[0]} official songs`.trim()
+        : normalizeForMatch(track.title).split(' ').slice(0, 3).join(' ');
   if (!query) return [];
   try {
-    const results = await searchFullLengthTracks(query, 12, signal);
-    return results.filter(
+    const results = await searchFullLengthTracks(query, 16, signal);
+    const valid = results.filter(
       (t) =>
         t.id !== track.id &&
+        normalizeForMatch(t.title) !== normalizeForMatch(track.title) &&
         (t.source !== 'youtube' || (isValidYouTubeVideoId(t.videoId) && !isYouTubeVideoFailed(t.videoId)))
     );
+
+    // Strictly prefer tracks whose ARTIST actually matches the playing track's artist(s)
+    // so searching "Alok" never queues "Happy Birthday Alok" by unrelated singers.
+    const artistMatched =
+      artists.length > 0
+        ? valid.filter((t) => artistMatchesTarget(t.artist, track.artist))
+        : valid;
+
+    const fullLengthMatched = artistMatched.filter((t) => t.isFullLength);
+    if (fullLengthMatched.length > 0) return fullLengthMatched.slice(0, 10);
+    if (artistMatched.length > 0) return artistMatched.slice(0, 10);
+
+    // Secondary attempt: if multi-artist query returned nothing, try second artist (e.g. Alan Walker)
+    if (artists.length >= 2) {
+      const secondaryResults = await searchFullLengthTracks(`${artists[1]} official songs`, 12, signal);
+      const secondaryMatched = secondaryResults.filter(
+        (t) =>
+          t.id !== track.id &&
+          t.isFullLength &&
+          artistMatchesTarget(t.artist, artists[1]) &&
+          (t.source !== 'youtube' || (isValidYouTubeVideoId(t.videoId) && !isYouTubeVideoFailed(t.videoId)))
+      );
+      if (secondaryMatched.length > 0) return secondaryMatched.slice(0, 10);
+    }
+
+    return [];
   } catch (err) {
     if ((err as Error).name === 'AbortError' && signal?.aborted) throw err;
     return [];
